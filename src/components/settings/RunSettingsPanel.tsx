@@ -1,6 +1,13 @@
 import { useState } from 'react'
 import type { Settings } from '../../types'
-import { MODELS, OMNI_RESOLUTIONS, PROVIDER_LABELS, PROVIDER_ORDER, getModel } from '../../lib/models'
+import {
+  MODELS,
+  OMNI_RESOLUTIONS,
+  PROVIDER_LABELS,
+  PROVIDER_ORDER,
+  THINKING_LABELS,
+  getModel,
+} from '../../lib/models'
 import { listXaiModels, effectiveXaiModelId, supportsXaiQuality } from '../../lib/xai'
 import { listOpenaiModels, effectiveOpenaiModelId, supportsExtendedQuality, openaiSizeFor } from '../../lib/openai'
 import { ApiKeySection } from './ApiKeySection'
@@ -204,6 +211,29 @@ export function RunSettingsPanel({ settings, onUpdate, apiKeys, onApiKeyChange, 
                 </Chip>
               ))}
             </div>
+          </Field>
+        )}
+
+        {model.thinkingLevels && (
+          <Field label="Thinking">
+            <div className="grid grid-cols-3 gap-1.5">
+              {model.thinkingLevels.map((level) => (
+                <Chip
+                  key={level}
+                  active={settings.thinkingLevel === level}
+                  onClick={() => onUpdate({ thinkingLevel: level })}
+                  disabled={disabled}
+                  wide
+                >
+                  {THINKING_LABELS[level]}
+                </Chip>
+              ))}
+            </div>
+            <p className="mt-1 text-[10px] text-zinc-600">
+              How hard the model thinks before it draws. High follows a detailed prompt most closely; Medium is
+              Google’s own default; Minimal is the fastest. Thinking is billed, and at High a 4K picture can take
+              minutes. Edits in the studio use this too.
+            </p>
           </Field>
         )}
 

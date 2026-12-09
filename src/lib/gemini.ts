@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai'
-import type { ParsedImagePart, ParsedResponse, Settings } from '../types'
+import type { ParsedImagePart, ParsedResponse, Settings, ThinkingChoice } from '../types'
 import { getModel } from './models'
 import { captionedReferences, referenceName } from './mentions'
 
@@ -28,6 +28,12 @@ function getClient(apiKey: string): GoogleGenAI {
 
 type Part = { text: string } | { inlineData: { mimeType: string; data: string } }
 
+const THINKING: Record<ThinkingChoice, ThinkingLevel> = {
+  minimal: ThinkingLevel.MINIMAL,
+  medium: ThinkingLevel.MEDIUM,
+  high: ThinkingLevel.HIGH,
+}
+
 const capitalise = (text: string) => text[0].toUpperCase() + text.slice(1)
 
 export const callGenerate: GenerateCaller = async ({ apiKey, settings, references }, signal) => {
@@ -52,10 +58,13 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
   if (model.supportsImageSize) imageConfig.imageSize = settings.imageSize
 
   // Nano Banana 3, 2.1 and 2 accept a thinking level for image generation
-  // (3 and 2.1 would think at "medium" left alone); hard-wired to HIGH for
-  // best prompt adherence. Sending it to models that don't support it (Pro,
-  // 2.5) would error, so it's gated.
-  const thinkingConfig = model.supportsThinking ? { thinkingLevel: ThinkingLevel.HIGH } : null
+  // (3 and 2.1 would think at "medium" left alone). On Nano Banana 3 it is
+  // the user's choice; elsewhere it is hard-wired to HIGH for best prompt
+  // adherence. Sending it to models that don't support it (Pro, 2.5) would
+  // error, so it's gated.
+  const thinkingConfig = !model.supportsThinking
+    ? null
+    : { thinkingLevel: model.thinkingLevels ? THINKING[settings.thinkingLevel] : ThinkingLevel.HIGH }
 
   // Grounding (Nano Banana 3 and 2.1): Web Search feeds the model text results about
   // the prompt; Image Search additionally returns image bytes it can draw from.
