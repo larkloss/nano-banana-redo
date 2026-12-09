@@ -186,6 +186,15 @@ export function MarkedImage({
     }
     // (window, capture: the pane keeps a second finger's press to itself)
     window.addEventListener('pointerdown', another, true)
+    // Esc takes the stroke back while it is being drawn — and is used up by
+    // that: it must not go on to close the studio around the painting
+    const escape = (key: KeyboardEvent) => {
+      if (key.key !== 'Escape') return
+      key.preventDefault()
+      key.stopPropagation()
+      endStroke(false)
+    }
+    window.addEventListener('keydown', escape, true)
     const p = toPicture(e, svg)
     const started: PaintStroke = { points: [{ x: reach(p.x), y: reach(p.y) }], r: paint.size, erase: paint.erase }
     brush.current = {
@@ -193,7 +202,10 @@ export function MarkedImage({
       stroke: started,
       x: e.clientX,
       y: e.clientY,
-      stop: () => window.removeEventListener('pointerdown', another, true),
+      stop: () => {
+        window.removeEventListener('pointerdown', another, true)
+        window.removeEventListener('keydown', escape, true)
+      },
     }
     setStroke(started)
   }

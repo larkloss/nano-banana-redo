@@ -14,6 +14,7 @@ import {
   drawStrokes,
   paintedBounds,
   planPaintEdit,
+  sentShare,
   type PaintPlan,
   type PaintStroke,
   type PixelRect,
@@ -46,23 +47,33 @@ const OUTSIDE_MEAN = 6
 
 export interface PaintJob {
   source: ImageBitmap
+  // The picture as it is held (a whole picture is sent as these bytes)
+  held: Blob
   width: number
   height: number
   strokes: PaintStroke[]
   plan: PaintPlan
-  // The box around the paint, in picture pixels
-  painted: PixelRect
+  // The mask exactly as it was sent: 1 where it is white, row by row, at the
+  // size sent. What is pasted goes by these very pixels, not by a second
+  // drawing of the strokes (which lands a pixel differently here and there).
+  mask: Uint8Array
+  // The box around its white pixels, in pixels of the mask
+  inked: PixelRect
 }
 
-// What is sent, and the small pictures that show the painted area
-export interface PaintPrepared {
+// What is sent: the image the model edits and the black-and-white mask of
+// the same size
+export interface PaintSend {
   plan: PaintPlan
   // The picture's own size
   width: number
   height: number
-  // The image the model edits, and the black-and-white mask of the same size
   base: Blob
   mask: Blob
+}
+
+// … and the small pictures that show the painted area
+export interface PaintPrepared extends PaintSend {
   // A see-through tint of the painted area, to lay over the picture
   tint: Blob
   // The picture, small, with the painted area tinted
@@ -72,8 +83,13 @@ export interface PaintPrepared {
 export interface PaintEditInfo {
   // The part of the picture that was sent, and at which size
   sent: PaintPlan
-  // It had to be sent smaller than it is: the painted part is softer
+  // The answer has fewer pixels than the part it was pasted into, which was
+  // enlarged to fit: the painted part is softer than the rest
   softer: boolean
+  // The size the part was sent at, and the size the answer came at, as a
+  // share of the part's own (1: its own size)
+  sentShare: number
+  answerShare: number
   answer: { width: number; height: number }
   // The answer differs from the original away from the paint (none of that
   // is in the result; the painted part may not line up with what is around it)
@@ -88,79 +104,127 @@ export interface PaintEditInfo {
 
 export type PaintComposite =
   | { kind: 'ok'; blob: Blob; info: PaintEditInfo }
-  // An answer that can't be used: one failed attempt
-  | { kind: 'reject'; reason: string }
+  // An answer that can't be used: one failed attempt. `shape`: because it
+  // came in another shape than what was sent — which the next answer to the
+  // same request will too
+  | { kind: 'reject'; reason: string; shape?: boolean }
 
 function discard(canvas: OffscreenCanvas): void {
   canvas.width = canvas.height = 0
 }
 
+const NOTHING_PAINTED = 'Nothing is painted — paint the area that may change first.'
+
+// `modelShapes`: plan the part that is sent in one of the model's own shapes
+// (see planPaintEdit)
 export async function preparePaintEdit(
   source: Blob,
   strokes: PaintStroke[],
+  modelShapes = false,
 ): Promise<{ job: PaintJob; prepared: PaintPrepared }> {
   const bitmap = await createImageBitmap(source)
   try {
-    const width = bitmap.width
-    const height = bitmap.height
-    const painted = paintedBounds(strokes, width, height)
-    if (!painted) throw new Error('Nothing is painted — paint the area that may change first.')
-    const plan = planPaintEdit(width, height, painted)
-    if ('problem' in plan) throw new Error(plan.problem)
-
-    const mask = await renderMask(strokes, width, height, plan)
-    const base = await renderBase(source, bitmap, plan)
+    const { job, sent } = await planned(bitmap, source, strokes, modelShapes)
     const { tint, guide } = await renderViews(bitmap, strokes)
-    return {
-      job: { source: bitmap, width, height, strokes, plan, painted },
-      prepared: { plan, width, height, base, mask, tint, guide },
-    }
+    return { job, prepared: { ...sent, tint, guide } }
   } catch (err) {
     bitmap.close()
     throw err
   }
 }
 
+// The same edit planned the other way (`modelShapes` or not), next to the
+// job it was prepared as: both read the one decoded picture
+export function replanPaintEdit(job: PaintJob, modelShapes: boolean): Promise<{ job: PaintJob; sent: PaintSend }> {
+  return planned(job.source, job.held, job.strokes, modelShapes)
+}
+
+async function planned(
+  bitmap: ImageBitmap,
+  held: Blob,
+  strokes: PaintStroke[],
+  modelShapes: boolean,
+): Promise<{ job: PaintJob; sent: PaintSend }> {
+  const width = bitmap.width
+  const height = bitmap.height
+  const painted = paintedBounds(strokes, width, height)
+  if (!painted) throw new Error(NOTHING_PAINTED)
+  const plan = planPaintEdit(width, height, painted, modelShapes)
+  if ('problem' in plan) throw new Error(plan.problem)
+  const mask = await renderMask(strokes, width, height, plan)
+  const base = await renderBase(held, bitmap, plan)
+  return {
+    job: { source: bitmap, held, width, height, strokes, plan, mask: mask.white, inked: mask.inked },
+    sent: { plan, width, height, base, mask: mask.blob },
+  }
+}
+
+// (jobs planned from one another share the decoded picture: release once)
 export function releasePaintEdit(job: PaintJob): void {
   job.source.close()
 }
 
 // The mask: pure white where the paint is, pure black elsewhere, exactly the
 // size of the image that is sent
-async function renderMask(strokes: PaintStroke[], width: number, height: number, plan: PaintPlan): Promise<Blob> {
-  const canvas = new OffscreenCanvas(plan.sendWidth, plan.sendHeight)
+async function renderMask(
+  strokes: PaintStroke[],
+  width: number,
+  height: number,
+  plan: PaintPlan,
+): Promise<{ blob: Blob; white: Uint8Array; inked: PixelRect }> {
+  const w = plan.sendWidth
+  const h = plan.sendHeight
+  const canvas = new OffscreenCanvas(w, h)
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-  drawStrokes(ctx, strokes, { width, height }, plan, { width: plan.sendWidth, height: plan.sendHeight })
-  const image = ctx.getImageData(0, 0, plan.sendWidth, plan.sendHeight)
+  drawStrokes(ctx, strokes, { width, height }, plan, { width: w, height: h })
+  const image = ctx.getImageData(0, 0, w, h)
   const data = image.data
-  let white = 0
-  for (let i = 0; i < data.length; i += 4) {
+  const white = new Uint8Array(w * h)
+  let x0 = w
+  let y0 = h
+  let x1 = -1
+  let y1 = -1
+  for (let p = 0; p < w * h; p++) {
+    const i = p * 4
     const on = data[i + 3] > 127
-    if (on) white++
     data[i] = data[i + 1] = data[i + 2] = on ? 255 : 0
     data[i + 3] = 255
+    if (!on) continue
+    white[p] = 1
+    const x = p % w
+    const y = (p - x) / w
+    if (x < x0) x0 = x
+    if (x > x1) x1 = x
+    if (y < y0) y0 = y
+    if (y > y1) y1 = y
   }
-  if (white === 0) {
+  if (x1 < 0) {
     discard(canvas)
-    throw new Error('Nothing is painted — paint the area that may change first.')
+    throw new Error(NOTHING_PAINTED)
   }
   ctx.putImageData(image, 0, 0)
   const blob = await canvas.convertToBlob({ type: 'image/png' })
   discard(canvas)
-  return blob
+  return { blob, white, inked: { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 } }
 }
 
-// The image the model edits. A whole picture goes as the bytes it is held
-// in; a part of one is cut out losslessly.
-async function renderBase(source: Blob, bitmap: ImageBitmap, plan: PaintPlan): Promise<Blob> {
-  const asHeld = source.type === 'image/png' || source.type === 'image/jpeg'
-  if (plan.whole && asHeld && source.size <= MAX_BASE_BYTES) return source
+// The part of the picture a plan sends, drawn at the size it is sent at
+function drawBase(bitmap: ImageBitmap, plan: PaintPlan): OffscreenCanvas {
   const canvas = new OffscreenCanvas(plan.sendWidth, plan.sendHeight)
   const ctx = canvas.getContext('2d')!
   const exact = plan.sendWidth === plan.width && plan.sendHeight === plan.height
   ctx.imageSmoothingEnabled = !exact
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(bitmap, plan.x, plan.y, plan.width, plan.height, 0, 0, plan.sendWidth, plan.sendHeight)
+  return canvas
+}
+
+// The image the model edits. A whole picture goes as the bytes it is held
+// in; a part of one is cut out losslessly.
+async function renderBase(held: Blob, bitmap: ImageBitmap, plan: PaintPlan): Promise<Blob> {
+  const asHeld = held.type === 'image/png' || held.type === 'image/jpeg'
+  if (plan.whole && asHeld && held.size <= MAX_BASE_BYTES) return held
+  const canvas = drawBase(bitmap, plan)
   let blob = await canvas.convertToBlob({ type: 'image/png' })
   // (only what the model looks at: the result is made from the original)
   if (blob.size > MAX_BASE_BYTES) blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.95 })
@@ -219,14 +283,14 @@ export async function composePaintEdit(job: PaintJob, answer: Blob): Promise<Pai
   try {
     const sentShape = plan.sendWidth / plan.sendHeight
     if (Math.abs(result.width / result.height / sentShape - 1) > SHAPE_TOLERANCE) {
-      return { kind: 'reject', reason: SHAPE_REJECT }
+      return { kind: 'reject', reason: SHAPE_REJECT, shape: true }
     }
     const outside = await compareOutside(job, result)
 
     // Everything below happens inside the box around the paint (with a
     // little room, so the paint's edge is inside it) — the rest of the
     // picture is only ever copied
-    const region = clip(grow(job.painted, 2), plan)
+    const region = pasteRegion(job)
     const rw = region.width
     const rh = region.height
     const { weight, feather } = blendWeights(job, region)
@@ -274,7 +338,9 @@ export async function composePaintEdit(job: PaintJob, answer: Blob): Promise<Pai
       blob,
       info: {
         sent: plan,
-        softer: plan.sendWidth < plan.width || plan.sendHeight < plan.height,
+        softer: answerSize.width * answerSize.height < plan.width * plan.height,
+        sentShare: sentShare(plan),
+        answerShare: Math.min(answerSize.width / plan.width, answerSize.height / plan.height),
         answer: answerSize,
         outsideChanged: outside.share > OUTSIDE_SHARE || outside.mean > OUTSIDE_MEAN,
         outsideShare: outside.share,
@@ -288,39 +354,58 @@ export async function composePaintEdit(job: PaintJob, answer: Blob): Promise<Pai
   }
 }
 
-const grow = (r: PixelRect, by: number): PixelRect => ({
-  x: r.x - by,
-  y: r.y - by,
-  width: r.width + 2 * by,
-  height: r.height + 2 * by,
-})
-
-function clip(r: PixelRect, to: PixelRect): PixelRect {
-  const x = Math.max(r.x, to.x)
-  const y = Math.max(r.y, to.y)
-  return {
-    x,
-    y,
-    width: Math.min(r.x + r.width, to.x + to.width) - x,
-    height: Math.min(r.y + r.height, to.y + to.height) - y,
-  }
+// The box of the picture that holds everything white in the mask, with two
+// pixels of room, in picture pixels. (It may reach past the part that was
+// sent, never past the picture.)
+function pasteRegion(job: PaintJob): PixelRect {
+  const { plan, inked, width: W, height: H } = job
+  const fx = plan.width / plan.sendWidth
+  const fy = plan.height / plan.sendHeight
+  const x0 = Math.max(0, plan.x + Math.floor(inked.x * fx) - 2)
+  const y0 = Math.max(0, plan.y + Math.floor(inked.y * fy) - 2)
+  const x1 = Math.min(W, plan.x + Math.ceil((inked.x + inked.width) * fx) + 2)
+  const y1 = Math.min(H, plan.y + Math.ceil((inked.y + inked.height) * fy) + 2)
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
 }
 
 // How much of the answer each pixel of `region` takes: 0 outside the paint,
-// rising from its edge to 1 a short way in. The picture's own edge is not an
-// edge of the paint: paint that runs off the picture is taken fully there.
+// rising from its edge to 1 a short way in. The paint is what the mask that
+// was sent says it is. A part sent at its own size: exactly the mask's white
+// pixels. A part sent at another size: where the strokes, drawn at the
+// picture's own size, AND the mask, enlarged, both say paint — so nothing
+// the model was told to preserve is ever pasted over. The picture's own edge
+// is not an edge of the paint: paint that runs off the picture is taken
+// fully there.
 function blendWeights(job: PaintJob, region: PixelRect): { weight: Float32Array; feather: number } {
-  const { width: W, height: H } = job
+  const { plan, mask, width: W, height: H } = job
   const rw = region.width
   const rh = region.height
-  const canvas = new OffscreenCanvas(rw, rh)
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-  drawStrokes(ctx, job.strokes, { width: W, height: H }, region, { width: rw, height: rh })
-  const alpha = ctx.getImageData(0, 0, rw, rh).data
-  discard(canvas)
+  const sw = plan.sendWidth
+  const sh = plan.sendHeight
+  const exact = sw === plan.width && sh === plan.height
+  let drawn: Uint8ClampedArray | null = null
+  if (!exact) {
+    const canvas = new OffscreenCanvas(rw, rh)
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+    drawStrokes(ctx, job.strokes, { width: W, height: H }, region, { width: rw, height: rh })
+    drawn = ctx.getImageData(0, 0, rw, rh).data
+    discard(canvas)
+  }
   const n = rw * rh
   const outside = new Uint8Array(n)
-  for (let p = 0; p < n; p++) outside[p] = alpha[p * 4 + 3] > 127 ? 0 : 1
+  for (let y = 0; y < rh; y++) {
+    // The mask's row and column for this pixel (its centre, when the mask
+    // has another size)
+    const py = region.y - plan.y + y
+    const my = exact ? py : Math.floor(((py + 0.5) * sh) / plan.height)
+    for (let x = 0; x < rw; x++) {
+      const p = y * rw + x
+      const px = region.x - plan.x + x
+      const mx = exact ? px : Math.floor(((px + 0.5) * sw) / plan.width)
+      const white = px >= 0 && py >= 0 && mx < sw && my < sh && mask[my * sw + mx] === 1
+      outside[p] = white && (!drawn || drawn[p * 4 + 3] > 127) ? 0 : 1
+    }
+  }
   // Depth into the paint becomes the weight in place
   const weight = distanceToSet(outside, rw, rh)
   let deepest = 0
@@ -345,8 +430,16 @@ async function compareOutside(job: PaintJob, result: ImageBitmap): Promise<{ sha
   const scale = Math.min(1, COMPARE_MAX / Math.max(plan.sendWidth, plan.sendHeight))
   const w = Math.max(1, Math.round(plan.sendWidth * scale))
   const h = Math.max(1, Math.round(plan.sendHeight * scale))
-  const mine = await smallCopy(job.source, plan, w, h)
-  const theirs = await smallCopy(result, { x: 0, y: 0, width: result.width, height: result.height }, w, h)
+  // Both small copies are made the same way: a picture of its own, shrunk by
+  // one and the same call. So what was sent is first drawn again as it went
+  // (the part cut out, pixel for pixel when it went at its own size) —
+  // shrinking a part straight out of the big picture gives other pixels than
+  // shrinking the same part as a picture of its own, enough on line art to
+  // look like a change.
+  const sent = drawBase(job.source, plan).transferToImageBitmap()
+  const mine = await smallCopy(sent, w, h)
+  sent.close()
+  const theirs = await smallCopy(result, w, h)
 
   const canvas = new OffscreenCanvas(w, h)
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!
@@ -362,10 +455,14 @@ async function compareOutside(job: PaintJob, result: ImageBitmap): Promise<{ sha
   for (let p = 0; p < w * h; p++) {
     const j = p * 4
     if (paint[j + 3] > 0) continue
+    // As shown — colour times how solid it is: what a see-through pixel's
+    // colour is stored as says nothing where none of it shows
+    const am = mine[j + 3] / 255
+    const at = theirs[j + 3] / 255
     const d = Math.max(
-      Math.abs(mine[j] - theirs[j]),
-      Math.abs(mine[j + 1] - theirs[j + 1]),
-      Math.abs(mine[j + 2] - theirs[j + 2]),
+      Math.abs(mine[j] * am - theirs[j] * at),
+      Math.abs(mine[j + 1] * am - theirs[j + 1] * at),
+      Math.abs(mine[j + 2] * am - theirs[j + 2] * at),
     )
     count++
     sum += d
@@ -374,22 +471,18 @@ async function compareOutside(job: PaintJob, result: ImageBitmap): Promise<{ sha
   return count > 0 ? { share: large / count, mean: sum / count } : { share: 0, mean: 0 }
 }
 
-// `rect` of a picture, shrunk to w×h by the browser's best resampling
-async function smallCopy(source: ImageBitmap, rect: PixelRect, w: number, h: number): Promise<Uint8ClampedArray> {
+// A picture shrunk to w×h by the browser's best resampling
+async function smallCopy(picture: ImageBitmap, w: number, h: number): Promise<Uint8ClampedArray> {
   const canvas = new OffscreenCanvas(w, h)
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!
   let small: ImageBitmap | null = null
   try {
-    small = await createImageBitmap(source, rect.x, rect.y, rect.width, rect.height, {
-      resizeWidth: w,
-      resizeHeight: h,
-      resizeQuality: 'high',
-    })
+    small = await createImageBitmap(picture, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high' })
     ctx.drawImage(small, 0, 0)
   } catch {
-    // (a browser that can't resize while cutting: its canvas does it)
+    // (a browser that can't resize this way: its canvas does it)
     ctx.imageSmoothingQuality = 'high'
-    ctx.drawImage(source, rect.x, rect.y, rect.width, rect.height, 0, 0, w, h)
+    ctx.drawImage(picture, 0, 0, w, h)
   } finally {
     small?.close()
   }

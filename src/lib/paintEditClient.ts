@@ -1,19 +1,35 @@
-import type { GenerateCaller } from './gemini'
-import type { ParsedImagePart, ParsedResponse, ThinkingChoice } from '../types'
-import type { PaintStroke } from './paint'
+import type { GenerateCaller, GenerateParams } from './gemini'
+import type { ImageSize, ParsedImagePart, ParsedResponse, ThinkingChoice } from '../types'
+import type { PaintPlan, PaintStroke } from './paint'
 import { base64ToBlob } from './imageUtils'
 import { blobToBase64 } from '../edit/lib/mask'
-import { imageSizeForPixels } from './models'
 import { EditorDead, untilAborted } from './localEditClient'
 import {
   composePaintEdit,
   preparePaintEdit,
+  replanPaintEdit,
   releasePaintEdit,
   type PaintComposite,
   type PaintEditInfo,
   type PaintPrepared,
+  type PaintSend,
 } from './paintEdit'
 import PaintEditWorker from './paintEdit.worker?worker&inline'
+
+// What this page has learned about the model, for as long as it is open.
+//
+// A part of any shape is sent as long as nothing says otherwise. Once the
+// model has answered such a part in a shape of its own — and then answered a
+// part in one of its own shapes properly — painted edits are planned in its
+// shapes from the start (see planPaintEdit).
+let modelShapesOnly = false
+// A lossless answer is asked for until the API has refused the request with
+// that field and taken the same request without it
+let askForPng = true
+
+// Whether painted edits are planned in the model's own shapes by now (the
+// studio plans ahead of Apply the same way the edit will be)
+export const paintsInModelShapes = () => modelShapesOnly
 
 // One painted edit: what is sent for it (the image, the mask), and the
 // compositor that turns each answer into the picture that is kept. The pixel
@@ -21,23 +37,40 @@ import PaintEditWorker from './paintEdit.worker?worker&inline'
 // be started (an unusual browser setup), it runs here instead, less smoothly.
 export interface PaintEditor {
   prepared: PaintPrepared
-  compose(answer: Blob): Promise<PaintComposite>
+  // Whether `prepared` is planned in the model's own shapes
+  modelShapes: boolean
+  // The same edit planned in the model's own shapes: made when an answer
+  // shows the need, once. Fails with what is wrong when no part in such a
+  // shape holds the painted area.
+  reshape(): Promise<PaintSend>
+  // `reshaped`: the answer is to what `reshape` made
+  compose(answer: Blob, reshaped?: boolean): Promise<PaintComposite>
   release(): void
   // What is known about each composite, by the part it travels as
   extras: WeakMap<ParsedImagePart, PaintEditInfo>
+  // Set when the answers showed that this edit can't work (the model won't
+  // keep to the shape it is sent) — the run ends with it
+  problem: string | null
 }
 
 // Throws what is wrong with the edit itself (nothing painted, a picture too
 // small), in words for the user
 export async function createPaintEditor(source: Blob, strokes: PaintStroke[]): Promise<PaintEditor> {
+  const modelShapes = modelShapesOnly
   try {
-    return await workerEditor(source, strokes)
+    return await workerEditor(source, strokes, modelShapes)
   } catch {
-    return inThreadEditor(source, strokes)
+    return inThreadEditor(source, strokes, modelShapes)
   }
 }
 
-async function workerEditor(source: Blob, strokes: PaintStroke[]): Promise<PaintEditor> {
+// Made at most once, also when asked for by several answers at a time
+function once<T>(make: () => Promise<T>): () => Promise<T> {
+  let made: Promise<T> | null = null
+  return () => (made ??= make())
+}
+
+async function workerEditor(source: Blob, strokes: PaintStroke[], modelShapes: boolean): Promise<PaintEditor> {
   const worker: Worker = new PaintEditWorker()
   let nextId = 1
   let dead: Error | null = null
@@ -65,30 +98,37 @@ async function workerEditor(source: Blob, strokes: PaintStroke[]): Promise<Paint
 
   let prepared: PaintPrepared
   try {
-    prepared = await call<PaintPrepared>({ type: 'prepare', source, strokes })
+    prepared = await call<PaintPrepared>({ type: 'prepare', source, strokes, modelShapes })
   } catch (err) {
     worker.terminate()
     throw err
   }
   return {
     prepared,
-    compose: (answer) => call<PaintComposite>({ type: 'compose', answer }),
+    modelShapes,
+    reshape: once(() => call<PaintSend>({ type: 'replan', modelShapes: true })),
+    compose: (answer, reshaped = false) => call<PaintComposite>({ type: 'compose', answer, replanned: reshaped }),
     // Also drops any composite still being worked on
     release: () => {
       worker.terminate()
       fail(new EditorDead('released'))
     },
     extras: new WeakMap(),
+    problem: null,
   }
 }
 
-async function inThreadEditor(source: Blob, strokes: PaintStroke[]): Promise<PaintEditor> {
-  const { job, prepared } = await preparePaintEdit(source, strokes)
+async function inThreadEditor(source: Blob, strokes: PaintStroke[], modelShapes: boolean): Promise<PaintEditor> {
+  const { job, prepared } = await preparePaintEdit(source, strokes, modelShapes)
+  const reshape = once(() => replanPaintEdit(job, true))
   return {
     prepared,
-    compose: (answer) => composePaintEdit(job, answer),
+    modelShapes,
+    reshape: async () => (await reshape()).sent,
+    compose: async (answer, reshaped = false) => composePaintEdit(reshaped ? (await reshape()).job : job, answer),
     release: () => releasePaintEdit(job),
     extras: new WeakMap(),
+    problem: null,
   }
 }
 
@@ -120,14 +160,24 @@ export function buildPaintPrompt(instruction: string): string {
   ].join('\n')
 }
 
-async function requestBody(prepared: PaintPrepared, request: PaintRequest): Promise<string> {
-  const [base, mask] = await Promise.all([blobToBase64(prepared.base), blobToBase64(prepared.mask)])
+// The answer size to ask for: the smallest the model has that is not smaller
+// than what is sent, so the answer goes back in without being enlarged. Its
+// "1K" pictures have about 1024 × 1024 pixels; a base image is never larger
+// than its "2K" ones.
+export function paintImageSize(plan: PaintPlan): ImageSize {
+  return plan.sendWidth * plan.sendHeight > 1024 * 1024 ? '2K' : '1K'
+}
+
+// `png`: ask for a lossless answer (otherwise the painted part arrives as a
+// JPEG, with its artefacts, next to lossless surroundings)
+async function requestBody(send: PaintSend, request: PaintRequest, png: boolean): Promise<string> {
+  const [base, mask] = await Promise.all([blobToBase64(send.base), blobToBase64(send.mask)])
   return JSON.stringify({
     contents: [
       {
         parts: [
           {
-            inlineData: { mimeType: prepared.base.type || 'image/png', data: base },
+            inlineData: { mimeType: send.base.type || 'image/png', data: base },
             imageMetadata: { referenceType: 'BASE_IMAGE' },
           },
           { inlineData: { mimeType: 'image/png', data: mask }, imageMetadata: { referenceType: 'MASK' } },
@@ -138,9 +188,8 @@ async function requestBody(prepared: PaintPrepared, request: PaintRequest): Prom
     generationConfig: {
       responseModalities: ['TEXT', 'IMAGE'],
       thinkingConfig: { thinkingLevel: request.thinkingLevel.toUpperCase() },
-      // About the size of what was sent, so the answer goes back in without
-      // being enlarged
-      imageConfig: { imageSize: imageSizeForPixels(prepared.plan.sendWidth, prepared.plan.sendHeight) },
+      imageConfig: { imageSize: paintImageSize(send.plan) },
+      ...(png ? { responseFormat: { image: { mimeType: 'IMAGE_PNG' } } } : {}),
     },
   })
 }
@@ -159,7 +208,7 @@ interface ApiResponse {
 // treats them alike: the HTTP status on the error, the API's own JSON as its
 // text (see errors.ts). No time limit of its own — a picture can take
 // minutes at the high thinking level; Stop ends it.
-async function send(apiKey: string, modelId: string, body: string, signal: AbortSignal): Promise<ParsedResponse> {
+async function post(apiKey: string, modelId: string, body: string, signal: AbortSignal): Promise<ParsedResponse> {
   const response = await fetch(`${API}/${modelId}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
@@ -197,39 +246,123 @@ async function send(apiKey: string, modelId: string, body: string, signal: Abort
   }
 }
 
+// What the turn says when the model won't keep to the shape it is sent. (No
+// figures in it: the retry engine reads three-digit numbers in an error as
+// an HTTP status.)
+const wrongShape = (again: boolean) =>
+  'Nano Banana 3 answered with a picture of another shape than it was sent' +
+  (again ? ' — also when it was sent a part in one of its own shapes' : '') +
+  ', so the answer can’t be pasted into the painted area. Paint a smaller area, or one spot at a time.'
+
+const samePlan = (a: PaintPlan, b: PaintPlan) =>
+  a.x === b.x &&
+  a.y === b.y &&
+  a.width === b.width &&
+  a.height === b.height &&
+  a.sendWidth === b.sendWidth &&
+  a.sendHeight === b.sendHeight
+
 // Stands in for the provider call of a painted edit: asks the model, and
 // turns its answer into the composited picture before the retry engine sees
 // it — or into a failed attempt when the answer can't be used, so the retry
 // loop simply tries again. `inner` is only used in mock mode (no key, no
 // network): it supplies the mock's pauses and refusals, and the "answer" is
 // what was sent with the painted area's colours inverted.
+//
+// An answer in another shape than what was sent is not such a failed
+// attempt: the next answer to the same request would come in that shape
+// too, and every one is paid for. The first time, the edit is planned again
+// in the model's own shapes and that is sent, once. If the answer to it
+// fits, the page plans that way from then on. If it is off as well — or no
+// part in such a shape holds the painted area — the edit ends there, for
+// every key.
 export function makePaintCaller(
   inner: GenerateCaller,
   editor: PaintEditor,
   request: PaintRequest,
   mock: boolean,
 ): GenerateCaller {
+  // What goes instead of `editor.prepared` once an answer has asked for it:
+  // every later call (any key) sends this
+  let reshaped: PaintSend | null = null
   // The same for every attempt and every key (the key travels in a header)
-  let body: Promise<string> | null = null
-  return async (params, signal) => {
-    let parsed: ParsedResponse
+  const bodies = new Map<string, Promise<string>>()
+  const body = (send: PaintSend, png: boolean) => {
+    const name = `${send === reshaped ? 'reshaped' : 'prepared'} ${png}`
+    let made = bodies.get(name)
+    if (!made) bodies.set(name, (made = requestBody(send, request, png)))
+    return made
+  }
+
+  const ask = async (send: PaintSend, params: GenerateParams, signal: AbortSignal): Promise<ParsedResponse> => {
     if (mock) {
-      parsed = await inner(params, signal)
-      if (parsed.images.length > 0) parsed = { ...parsed, images: [await mockAnswer(editor.prepared)] }
-    } else {
-      body ??= requestBody(editor.prepared, request)
-      parsed = await send(params.apiKey, request.modelId, await body, signal)
+      const parsed = await inner(params, signal)
+      return parsed.images.length > 0 ? { ...parsed, images: [await mockAnswer(send)] } : parsed
     }
-    if (parsed.images.length === 0) return parsed
-    const raw = parsed.images[0]
-    let outcome: PaintComposite
+    const png = askForPng
     try {
-      outcome = await untilAborted(editor.compose(raw.blob ?? base64ToBlob(raw.base64, raw.mimeType)), signal)
+      return await post(params.apiKey, request.modelId, await body(send, png), signal)
+    } catch (err) {
+      if (!png || (err as { status?: unknown } | null)?.status !== 400) throw err
+      // Refused as a broken request, with the field for a lossless answer
+      // in it: that field may be why (a refused request costs nothing). Once
+      // more without it — and if this goes through, never with it again. If
+      // it is refused too, that refusal is the one reported.
+      const parsed = await post(params.apiKey, request.modelId, await body(send, false), signal)
+      askForPng = false
+      return parsed
+    }
+  }
+
+  // The answer's picture composited, or null when it can't be read
+  const compose = async (parsed: ParsedResponse, toReshaped: boolean, signal: AbortSignal) => {
+    const raw = parsed.images[0]
+    try {
+      return await untilAborted(
+        editor.compose(raw.blob ?? base64ToBlob(raw.base64, raw.mimeType), toReshaped),
+        signal,
+      )
     } catch (err) {
       if (signal.aborted || err instanceof EditorDead) throw err
-      return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
+      return null
     }
+  }
+  const end = (problem: string): never => {
+    editor.problem = problem
+    // No status, no "network": the engine treats it as fatal for this key
+    throw new Error(problem)
+  }
+  const unreadable: ParsedResponse = { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
+
+  return async (params, signal) => {
+    // (ended by another key's answer: nothing more is sent)
+    if (editor.problem) throw new Error(editor.problem)
+    let toReshaped = reshaped !== null
+    let parsed = await ask(reshaped ?? editor.prepared, params, signal)
+    if (parsed.images.length === 0) return parsed
+    let outcome = await compose(parsed, toReshaped, signal)
+    if (outcome?.kind === 'reject' && outcome.shape) {
+      // Already in one of the model's shapes: nothing else to send
+      if (toReshaped || editor.modelShapes) return end(wrongShape(toReshaped))
+      let next: PaintSend | null = null
+      try {
+        next = reshaped ?? (await untilAborted(editor.reshape(), signal))
+      } catch (err) {
+        if (signal.aborted || err instanceof EditorDead) throw err
+        // (no part in a shape of the model's holds the painted area)
+      }
+      if (!next || samePlan(next.plan, editor.prepared.plan)) return end(wrongShape(false))
+      reshaped = next
+      toReshaped = true
+      parsed = await ask(next, params, signal)
+      if (parsed.images.length === 0) return parsed
+      outcome = await compose(parsed, true, signal)
+      if (outcome?.kind === 'reject' && outcome.shape) return end(wrongShape(true))
+    }
+    if (!outcome) return unreadable
     if (outcome.kind === 'reject') return { images: [], finishReason: 'STOP', text: outcome.reason }
+    // (a part in the model's shape came back in that shape: from now on)
+    if (toReshaped) modelShapesOnly = true
     // The composite travels on as the bytes the compositor wrote
     const part: ParsedImagePart = { base64: '', mimeType: outcome.blob.type, blob: outcome.blob }
     editor.extras.set(part, outcome.info)
@@ -237,8 +370,8 @@ export function makePaintCaller(
   }
 }
 
-async function mockAnswer(prepared: PaintPrepared): Promise<ParsedImagePart> {
-  const [base, mask] = await Promise.all([createImageBitmap(prepared.base), createImageBitmap(prepared.mask)])
+async function mockAnswer(send: PaintSend): Promise<ParsedImagePart> {
+  const [base, mask] = await Promise.all([createImageBitmap(send.base), createImageBitmap(send.mask)])
   try {
     const canvas = new OffscreenCanvas(base.width, base.height)
     const ctx = canvas.getContext('2d')!

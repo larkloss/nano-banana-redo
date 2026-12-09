@@ -60,6 +60,9 @@ npm run dev
   going. Note: Gemini rate limits are per Google Cloud *project*, so the two keys must come
   from different projects to actually double throughput
 - **Gallery**: lightbox view, per-image download, download-all as zip
+- **Paint area** (edit studio, Nano Banana 3): brush over what should change and say what to
+  do there; only the painted area is taken from the model's answer, the rest of the picture
+  stays the original, pixel for pixel
 - **Zoom**: the large view and the edit studio's stage have − / + / Fit / 100% buttons;
   Ctrl/⌘ + wheel or a pinch zooms about the pointer, a drag pans. Zoom is display only
 - **Light on memory**: while the tab is open, pictures are kept in the browser's own storage

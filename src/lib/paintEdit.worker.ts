@@ -1,26 +1,35 @@
 // Background thread for painted edits (see paintEditClient.ts)
-import { composePaintEdit, preparePaintEdit, releasePaintEdit, type PaintJob } from './paintEdit'
+import { composePaintEdit, preparePaintEdit, replanPaintEdit, releasePaintEdit, type PaintJob } from './paintEdit'
 import type { PaintStroke } from './paint'
 
 type Request =
-  | { id: number; type: 'prepare'; source: Blob; strokes: PaintStroke[] }
-  | { id: number; type: 'compose'; answer: Blob }
+  | { id: number; type: 'prepare'; source: Blob; strokes: PaintStroke[]; modelShapes: boolean }
+  // The same edit planned the other way: answers to it are composed against it
+  | { id: number; type: 'replan'; modelShapes: boolean }
+  | { id: number; type: 'compose'; answer: Blob; replanned: boolean }
   | { id: number; type: 'release' }
 
 let job: PaintJob | null = null
+let replanned: PaintJob | null = null
 
 async function handle(msg: Request): Promise<void> {
   try {
     if (msg.type === 'prepare') {
-      const made = await preparePaintEdit(msg.source, msg.strokes)
+      const made = await preparePaintEdit(msg.source, msg.strokes, msg.modelShapes)
       job = made.job
       self.postMessage({ id: msg.id, ok: true, outcome: made.prepared })
-    } else if (msg.type === 'compose') {
+    } else if (msg.type === 'replan') {
       if (!job) throw new Error('not prepared')
-      self.postMessage({ id: msg.id, ok: true, outcome: await composePaintEdit(job, msg.answer) })
+      const made = await replanPaintEdit(job, msg.modelShapes)
+      replanned = made.job
+      self.postMessage({ id: msg.id, ok: true, outcome: made.sent })
+    } else if (msg.type === 'compose') {
+      const target = msg.replanned ? replanned : job
+      if (!target) throw new Error('not prepared')
+      self.postMessage({ id: msg.id, ok: true, outcome: await composePaintEdit(target, msg.answer) })
     } else {
       if (job) releasePaintEdit(job)
-      job = null
+      job = replanned = null
       self.postMessage({ id: msg.id, ok: true })
     }
   } catch (err) {

@@ -14,7 +14,10 @@
 // The answers are made in a second, empty page from what the app sent: the
 // base image with the masked area turned green (an answer that keeps to the
 // mask), or changed in the ways a real answer might be — everywhere, as a
-// JPEG, at another size, in another shape.
+// JPEG, at another size, in another shape. Nothing here talks to the real
+// model: what it answers to a masked edit (which size, which shape, whether
+// it takes the request for a lossless answer) is not known from here, so the
+// app's handling of each possibility is what is checked.
 const { chromium } = require('playwright')
 const fs = require('fs')
 const path = require('path')
@@ -40,7 +43,11 @@ const PIC = `${STAGE} img:not([aria-hidden])`
 const PAINT = `${DLG} svg[data-paint]`
 const GREEN = [0, 200, 80]
 // The brush sizes on offer, as a share of the picture's shorter side
-const BRUSH = { S: 0.02, M: 0.045, L: 0.09 }
+const BRUSH = { XS: 0.006, S: 0.02, M: 0.045, L: 0.09 }
+// The 2K sizes Nano Banana 3 draws (Google's table), and the limits of a base image
+const MODEL_2K = ['2048x2048', '1024x4096', '4096x1024', '704x5632', '5632x704', '1664x2496', '2496x1664', '1752x2336', '2336x1752', '1817x2272', '2272x1817', '1530x2720', '2720x1530', '3061x1312']
+const patches = (w, h) => Math.ceil(w / 32) * Math.ceil(h / 32)
+const withinLimits = (w, h) => Math.min(w, h) >= 512 && Math.max(w / h, h / w) <= 8 && patches(w, h) <= 4096
 
 // ---- The second page: makes answers, and reads what was sent ----------------
 async function makeHelper(browser) {
@@ -68,7 +75,7 @@ async function makeHelper(browser) {
     }
     window.tools = {
       // An answer to (base, mask), in one of the ways named above
-      async answer({ base, baseMime, mask, mode }) {
+      async answer({ base, baseMime, mask, mode, size }) {
         const [bm, mm] = [await decode(base, baseMime), await decode(mask)]
         const W = bm.width, H = bm.height
         const img = pixels(bm), m = pixels(mm).data, d = img.data
@@ -80,6 +87,16 @@ async function makeHelper(browser) {
         const full = new OffscreenCanvas(W, H)
         full.getContext('2d').putImageData(img, 0, 0)
         if (mode === 'jpeg') return { data: await encode(full, 'image/jpeg', 0.9), mimeType: 'image/jpeg' }
+        if (mode === 'model-shape' || mode === 'fixed') {
+          // A model that only draws in its own shapes: the one nearest to
+          // what it was sent, at its 1K size — or always the one size given
+          const SIZES = [[1024, 1024], [512, 2048], [2048, 512], [352, 2816], [2816, 352], [832, 1248], [1248, 832], [864, 1152], [1152, 864], [895, 1120], [1120, 895], [756, 1344], [1344, 756], [1493, 640]]
+          const [ow, oh] = size || SIZES.map(([w, h]) => [w, h, Math.abs(Math.log(w / h / (W / H)))]).sort((a, b) => a[2] - b[2])[0]
+          const out = new OffscreenCanvas(ow, oh), x = out.getContext('2d')
+          x.imageSmoothingQuality = 'high'
+          x.drawImage(full, 0, 0, W, H, 0, 0, ow, oh)
+          return { data: await encode(out), mimeType: 'image/png', size: [ow, oh] }
+        }
         const scale = mode === 'half' ? 0.5 : mode === 'double' ? 2 : 1
         const cut = mode === 'wrong-shape' ? 0.7 : 1
         if (scale === 1 && cut === 1) return { data: await encode(full), mimeType: 'image/png' }
@@ -92,6 +109,31 @@ async function makeHelper(browser) {
       async small(width, height) {
         const c = new OffscreenCanvas(width, height), x = c.getContext('2d')
         x.fillStyle = '#446'; x.fillRect(0, 0, width, height); x.fillStyle = '#fc6'; x.fillRect(40, 40, width / 2, height / 2)
+        return encode(c)
+      },
+      // Line art: black lines and screentone dots on white, like a comic page
+      async lineart(W, H) {
+        const c = new OffscreenCanvas(W, H), x = c.getContext('2d')
+        x.fillStyle = '#fff'; x.fillRect(0, 0, W, H)
+        x.strokeStyle = '#000'; x.lineWidth = 6
+        let seed = 7
+        const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+        for (let i = 0; i < 900; i++) { x.beginPath(); x.moveTo(rnd() * W, rnd() * H); x.bezierCurveTo(rnd() * W, rnd() * H, rnd() * W, rnd() * H, rnd() * W, rnd() * H); x.stroke() }
+        x.fillStyle = '#000'
+        for (let y = 0; y < H / 2; y += 14) for (let xx = 0; xx < W / 2; xx += 14) { x.beginPath(); x.arc(xx + (y / 14 % 2) * 7, y, 4, 0, 7); x.fill() }
+        return encode(c)
+      },
+      // A picture with transparency: clear in one third, half see-through in
+      // another (with colour stored under the clear pixels, as files have)
+      async clear(W, H) {
+        const c = new OffscreenCanvas(W, H), x = c.getContext('2d')
+        const img = x.createImageData(W, H), d = img.data
+        for (let y = 0; y < H; y++) for (let xx = 0; xx < W; xx++) {
+          const i = (y * W + xx) * 4
+          d[i] = (xx * 7) & 255; d[i + 1] = (y * 5) & 255; d[i + 2] = ((xx + y) * 3) & 255
+          d[i + 3] = xx < W / 3 ? 0 : xx < (2 * W) / 3 ? 8 + ((xx + y) % 120) : 255
+        }
+        x.putImageData(img, 0, 0)
         return encode(c)
       },
       // What was sent, measured: sizes, whether the mask is pure black and
@@ -183,13 +225,13 @@ async function open(browser, helper, first, { viewport = { width: 1440, height: 
       return picture(calls.plain.length === 1 ? first : b64(kase, 'result.png'))
     }
     calls.paint.push({ url: request.url(), method: request.method(), headers: request.headers(), body })
-    const next = calls.script.shift() || { mode: 'inside' }
+    const next = calls.script.shift() || calls.always || { mode: 'inside' }
     if (next.status) return json({ error: { code: next.status, message: next.message, status: next.name, ...(next.details ? { details: next.details } : {}) } }, next.status)
     if (next.block) return json({ promptFeedback: { blockReason: next.block } })
     if (next.finish) return json({ candidates: [{ content: { parts: [] }, finishReason: next.finish }] })
     if (next.hang) return new Promise((resolve) => calls.hung.push(() => route.abort().catch(() => undefined).then(resolve)))
     const [base, mask] = parts
-    const made = (mode) => helper.evaluate((a) => window.tools.answer(a), { base: base.inlineData.data, baseMime: base.inlineData.mimeType, mask: mask.inlineData.data, mode })
+    const made = (mode) => helper.evaluate((a) => window.tools.answer(a), { base: base.inlineData.data, baseMime: base.inlineData.mimeType, mask: mask.inlineData.data, mode, size: next.size })
     const answer = await made(next.mode)
     // The model's thinking comes as parts of its own, which are not results
     const before = next.thoughts ? [{ text: 'Thinking about the mug…', thought: true }, { inlineData: (await made('red')), thought: true }] : []
@@ -222,6 +264,22 @@ const onScreen = (v, fx, fy) => ({ x: v.x + fx * v.w, y: v.y + fy * v.h })
 const tool = (p, name) => p.locator(`${DLG} [role=group][aria-label=Tool] button`, { hasText: name })
 const brushButton = (p, name) => p.locator(`${DLG} [data-paint-tools] button`, { hasText: new RegExp(`^${name}$`) })
 const strokes = (p) => p.evaluate((sel) => JSON.parse(document.querySelector(sel)?.getAttribute('data-paint') || 'null'), PAINT)
+// How the app says, before Apply, it would send what is painted now ({ x, y, width, height, sendWidth, sendHeight, whole } or { problem }), and the line it shows by Apply when that is smaller than the part itself
+const planOf = (p) => p.evaluate((DLG) => JSON.parse(document.querySelector(`${DLG} [data-paint-plan]`)?.getAttribute('data-paint-plan') || 'null'), DLG)
+const saidAhead = (p) => p.evaluate((DLG) => document.querySelector(`${DLG} [data-paint-ahead]`)?.innerText || '', DLG)
+const asideNote = (p) => p.locator(`${DLG} [data-paint-aside]`)
+// Picture points in the 220×80 px block at the picture's top-left corner that the pointer can't reach because the tool switch is over them
+const underSwitch = (p) => p.evaluate(({ STAGE, PIC }) => {
+  const r = document.querySelector(PIC).getBoundingClientRect(), stage = document.querySelector(STAGE).parentElement.getBoundingClientRect()
+  let n = 0
+  for (let dy = 1; dy < 80; dy += 2) for (let dx = 1; dx < 220; dx += 2) {
+    const x = r.x + dx, y = r.y + dy
+    if (x < stage.left || y < stage.top || x >= stage.right || y >= stage.bottom) continue
+    if (document.elementFromPoint(x, y)?.closest('[role=group][aria-label=Tool]')) n++
+  }
+  const g = document.querySelector('[role=dialog] [role=group][aria-label=Tool]').getBoundingClientRect()
+  return { blocked: n * 4, overStage: !(g.right <= stage.left || g.left >= stage.right || g.bottom <= stage.top || g.top >= stage.bottom) }
+}, { STAGE, PIC })
 const arrowsShown = (p) => p.locator(`${DLG} g[data-mark-x]`).count()
 const applyButton = (p) => p.locator(`${DLG} button:has-text("Apply edit")`)
 const zoomButton = (p, label) => p.locator(`${DLG} [role=group][aria-label=Zoom] button[aria-label^="${label}"]`)
@@ -264,8 +322,13 @@ const hasVersion = (p, alt) => p.evaluate(({ DLG, alt }) => [...document.querySe
 // Two versions (by alt text) compared pixel by pixel, all four channels,
 // against where the brush went: differences outside the painted area, and
 // what the painted area's inside (past the blend at its edge) became
-async function compare(p, a, b, stroke, tolerance = 12) {
-  return p.evaluate(async ({ a, b, stroke, GREEN, DLG, tolerance }) => {
+// `sent`: the mask as it was sent ({ mask: base64 PNG, rect: [x, y, w, h] of
+// the part in the picture }) — then every changed pixel is also held against
+// it exactly: `stray` counts changed pixels the mask said to preserve (the
+// mask enlarged to the part, when it was sent smaller), `unpasted` white
+// ones that stayed as they were
+async function compare(p, a, b, stroke, tolerance = 12, sent = null) {
+  return p.evaluate(async ({ a, b, stroke, GREEN, DLG, tolerance, sent }) => {
     const imgs = [...document.querySelectorAll(`${DLG} section img`)]
     const url = (alt) => { const i = imgs.find((i) => i.alt === alt); return i.dataset.full || i.src }
     const blob = await (await fetch(url(b))).blob()
@@ -276,6 +339,16 @@ async function compare(p, a, b, stroke, tolerance = 12) {
     const out = { source: [W, H], result: [C.width, C.height], type: blob.type, png: head.join(',') === '137,80,78,71,13,10,26,10', bytes: blob.size }
     if (C.width !== W || C.height !== H) return out
     const pa = px(A), pc = px(C), unit = Math.min(W, H), r = stroke.r * unit
+    let white = null
+    if (sent) {
+      const M = await createImageBitmap(new Blob([Uint8Array.from(atob(sent.mask), (ch) => ch.charCodeAt(0))], { type: 'image/png' }))
+      const pm = px(M), [rx, ry, rw, rh] = sent.rect
+      white = (x, y) => {
+        if (x < rx || y < ry || x >= rx + rw || y >= ry + rh) return false
+        const mx = Math.floor(((x - rx + 0.5) * M.width) / rw), my = Math.floor(((y - ry + 0.5) * M.height) / rh)
+        return pm[(my * M.width + mx) * 4] > 127
+      }
+    }
     const pts = stroke.points.map((pt) => [pt.x * W, pt.y * H])
     const dist = (x, y) => {
       let best = Infinity
@@ -290,10 +363,11 @@ async function compare(p, a, b, stroke, tolerance = 12) {
     }
     // The blend at the paint's edge is at most this deep (see paintEdit.ts)
     const feather = Math.max(2, 0.006 * unit)
-    let changed = 0, outside = 0, furthest = 0, deep = 0, deepChanged = 0, deepGreen = 0, deepNear = 0
+    let changed = 0, outside = 0, furthest = 0, deep = 0, deepChanged = 0, deepGreen = 0, deepNear = 0, stray = 0, unpasted = 0
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 4
       const differs = pa[i] !== pc[i] || pa[i + 1] !== pc[i + 1] || pa[i + 2] !== pc[i + 2] || pa[i + 3] !== pc[i + 3]
+      if (white) { const on = white(x, y); if (differs && !on) stray++; if (!differs && on) unpasted++ }
       if (differs) {
         changed++
         const d = dist(x, y)
@@ -311,12 +385,18 @@ async function compare(p, a, b, stroke, tolerance = 12) {
       if (pc[i] === GREEN[0] && pc[i + 1] === GREEN[1] && pc[i + 2] === GREEN[2] && pc[i + 3] === 255) deepGreen++
       if (Math.abs(pc[i] - GREEN[0]) <= tolerance && Math.abs(pc[i + 1] - GREEN[1]) <= tolerance && Math.abs(pc[i + 2] - GREEN[2]) <= tolerance) deepNear++
     }
-    return { ...out, changed, outside, furthest: Math.round(furthest * 100) / 100, deep, deepChanged, deepGreen, deepNear }
-  }, { a, b, stroke, GREEN, DLG, tolerance })
+    return { ...out, changed, outside, furthest: Math.round(furthest * 100) / 100, deep, deepChanged, deepGreen, deepNear, ...(white ? { stray, unpasted } : {}) }
+  }, { a, b, stroke, GREEN, DLG, tolerance, sent })
 }
-const kept = (c) => `${c.result?.join('×')} ${c.type}, ${c.changed} px changed, ${c.outside} of them outside the paint (furthest ${c.furthest}px past its edge), inside: ${c.deepChanged}/${c.deep} changed, ${c.deepGreen} exactly the answer’s`
-// The picture is its source everywhere outside the paint, a lossless PNG of the source's size
-const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] === c.source[0] && c.result[1] === c.source[1] && c.outside === 0 && c.changed > 0
+const kept = (c) => `${c.result?.join('×')} ${c.type}, ${c.changed} px changed, ${'stray' in c ? `${c.stray} of them black in the mask that was sent (${c.unpasted} white ones unchanged)` : `${c.outside} of them outside the paint (furthest ${c.furthest}px past its edge)`}, inside: ${c.deepChanged}/${c.deep} changed, ${c.deepGreen} exactly the answer’s`
+// The picture is its source everywhere outside the paint, a lossless PNG of
+// the source's size. With the mask that was sent at hand, "outside" is exact:
+// not one pixel that is black in it has changed. (Without it, by where the
+// brush went, to a pixel and a half.)
+const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] === c.source[0] && c.result[1] === c.source[1] && ('stray' in c ? c.stray === 0 : c.outside === 0) && c.changed > 0
+// The mask of a painted request, for `compare` (`rect`: where the part that was sent lies in the picture)
+const maskOf = (call, rect) => ({ mask: call.body.contents[0].parts[1].inlineData.data, rect })
+const sizeOfPart = (helper, part) => helper.evaluate(async ({ data, mime }) => { const bm = await createImageBitmap(await (await fetch(`data:${mime};base64,${data}`)).blob()); return [bm.width, bm.height] }, { data: part.inlineData.data, mime: part.inlineData.mimeType })
 
 ;(async () => {
   const browser = await chromium.launch()
@@ -330,6 +410,8 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     // The tool switch, and which model it needs
     check('the studio opens on Nano Banana 3 with the arrows tool on', (await p.locator('#studio-model').inputValue()) === NB3 && (await tool(p, 'Arrows').getAttribute('aria-pressed')) === 'true' && (await p.locator(PAINT).count()) === 0)
     check('the paint tool is offered with Nano Banana 3', await tool(p, 'Paint area').isEnabled())
+    const place = await underSwitch(p)
+    check('the tool switch sits under the stage: no part of it is over the picture', !place.overStage && place.blocked === 0, JSON.stringify(place))
     await p.locator('#studio-model').selectOption('gemini-nano-banana-2.1')
     const off = { disabled: await tool(p, 'Paint area').isDisabled(), title: await tool(p, 'Paint area').getAttribute('title') }
     check('with another model it is shown disabled, saying it needs Nano Banana 3', off.disabled && /Nano Banana 3/.test(off.title), off.title)
@@ -382,10 +464,13 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     await brushButton(p, 'L').click()
     await p.mouse.move(hoverAt.x, hoverAt.y); await frame(p)
     const ringL = await ring()
+    await brushButton(p, 'XS').click()
+    await p.mouse.move(hoverAt.x + 2, hoverAt.y); await frame(p)
+    const ringXS = await ring()
     await brushButton(p, 'S').click()
     await p.mouse.move(hoverAt.x + 1, hoverAt.y); await frame(p)
     const ringS = await ring()
-    check('L is a 9% brush and S a 2% one', near(ringL.r, BRUSH.L * unit1, 0.5) && near(ringS.r, BRUSH.S * unit1, 0.5), `${r2(ringL.r)}px, ${r2(ringS.r)}px`)
+    check('L is a 9% brush, S a 2% one, and XS a fine 0.6% one', near(ringL.r, BRUSH.L * unit1, 0.5) && near(ringS.r, BRUSH.S * unit1, 0.5) && near(ringXS.r, BRUSH.XS * unit1, 0.5) && (await p.locator(`${DLG} [data-paint-tools] button[aria-pressed]`).count()) === 5, `${r2(ringL.r)}px, ${r2(ringS.r)}px, ${r2(ringXS.r)}px`)
     const paintTool = (name) => p.locator(`${DLG} [data-paint-tools] button`, { hasText: name })
     // (a spot on the first stroke, which the eraser is then dragged across)
     const crossing = onScreen(v1, 0.45, 0.4725)
@@ -462,6 +547,7 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     check('its parts are exactly: the image tagged BASE_IMAGE, the mask tagged MASK, then the text', sent.body.contents?.length === 1 && parts.length === 3 && parts[0].imageMetadata?.referenceType === 'BASE_IMAGE' && Boolean(parts[0].inlineData) && parts[1].imageMetadata?.referenceType === 'MASK' && parts[1].inlineData?.mimeType === 'image/png' && typeof parts[2].text === 'string' && !parts[2].inlineData && !parts[2].imageMetadata, parts.map((part) => part.imageMetadata?.referenceType || (part.text ? 'text' : '?')).join(', '))
     check('the text carries the instruction', /turn the saucer into green glass/.test(parts[2]?.text || ''), JSON.stringify(parts[2]?.text))
     check('the thinking level follows the setting, and a picture of about the size sent is asked for', config.thinkingConfig?.thinkingLevel === 'MEDIUM' && config.imageConfig?.imageSize === '1K' && JSON.stringify(config.responseModalities) === '["TEXT","IMAGE"]', JSON.stringify(config))
+    check('a lossless answer is asked for (responseFormat.image.mimeType IMAGE_PNG)', config.responseFormat?.image?.mimeType === 'IMAGE_PNG' && Object.keys(config).sort().join() === 'imageConfig,responseFormat,responseModalities,thinkingConfig', Object.keys(config).join(', '))
     check('no system instruction and no tools go with it (both are set on the main page)', !('systemInstruction' in sent.body) && !('system_instruction' in sent.body) && !('tools' in sent.body) && !('systemInstruction' in config) && !/purple/.test(JSON.stringify(sent.body).slice(-2000)), Object.keys(sent.body).join(', '))
     check('a 900×600 picture is sent whole, as the bytes it is held in', parts[0]?.inlineData?.data === first && parts[0]?.inlineData?.mimeType === 'image/png')
     const measured = await helper.evaluate((a) => window.tools.sent(a), { base: parts[0].inlineData.data, baseMime: parts[0].inlineData.mimeType, mask: parts[1].inlineData.data, maskMime: 'image/png', stroke, picture: [900, 600] })
@@ -470,8 +556,9 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
 
     // What is kept
     check('the edit is done on the first try', /Done on the first try/.test(said), said.split('\n').find((l) => /Done|Gave|wrong/.test(l)))
-    const c1 = await compare(p, 'Original', 'Version 1', stroke)
+    const c1 = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(sent, [0, 0, 900, 600]))
     check('the kept version is the picture’s own size, a lossless PNG, identical to the source everywhere outside the paint', untouchedOutside(c1), kept(c1))
+    check('… pasted into exactly the pixels that are white in the mask that was sent: not one black pixel changed, not one white pixel left', c1.stray === 0 && c1.unpasted === 0 && c1.changed === measured.white, `${c1.changed} changed, ${measured.white} white in the mask, ${c1.stray} stray, ${c1.unpasted} unpasted`)
     check('… and inside the paint it is the answer, pixel for pixel past the blend (not the model’s thinking picture)', c1.deep > 500 && c1.deepGreen === c1.deep, kept(c1))
     const bubble = await p.evaluate((DLG) => {
       const turn = [...document.querySelectorAll(`${DLG} section:nth-of-type(2) .space-y-4 > .space-y-2`)].pop()
@@ -504,10 +591,11 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
       const text = await apply(p, label)
       const requests = calls.paint.length - before
       let c = null
-      if (expect.result) { version++; c = await compare(p, 'Original', `Version ${version}`, s, expect.tolerance) }
+      // (held against the mask of the request that was answered: the last one)
+      if (expect.result) { version++; c = await compare(p, 'Original', `Version ${version}`, s, expect.tolerance, maskOf(calls.paint[calls.paint.length - 1], [0, 0, 900, 600])) }
       return { text, requests, c, s }
     }
-    const line = (text) => text.split('\n').find((l) => /Done|Gave|Stopped|rejected|wrong|denied/.test(l)) || text.slice(0, 120)
+    const line = (text) => text.split('\n').find((l) => /Done|Gave|Stopped|rejected|wrong|denied|another shape/.test(l)) || text.slice(0, 120)
 
     const everywhere = await round('an answer that differs everywhere', [{ mode: 'everywhere' }], { result: true })
     check('an answer that changed the whole picture: still identical outside the paint', untouchedOutside(everywhere.c) && everywhere.c.deepChanged === everywhere.c.deep, kept(everywhere.c))
@@ -519,11 +607,14 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
 
     const half = await round('an answer at half size', [{ mode: 'half' }], { result: true, tolerance: 48 })
     check('an answer at half the size: scaled back up, identical outside the paint, the answer inside', untouchedOutside(half.c) && half.c.deepNear === half.c.deep && !/outside the painted area too/.test(half.text), kept(half.c))
+    check('… and the turn says the painted part is softer, and by how much (the part was sent at full size; the answer came at 50%)', /answer came back smaller than what it was sent \(at 50% size\).*softer/.test(half.text) && !/too large to send/.test(half.text), half.text.split('\n').find((l) => /softer/.test(l)) || 'no note')
     const twice = await round('an answer at double size', [{ mode: 'double' }], { result: true, tolerance: 48 })
-    check('an answer at double the size: scaled back down, identical outside the paint, the answer inside', untouchedOutside(twice.c) && twice.c.deepNear === twice.c.deep && !/outside the painted area too/.test(twice.text), kept(twice.c))
+    check('an answer at double the size: scaled back down, identical outside the paint, the answer inside — and nothing said about softness', untouchedOutside(twice.c) && twice.c.deepNear === twice.c.deep && !/outside the painted area too/.test(twice.text) && !/softer/.test(twice.text) && !/softer/.test(jpeg.text), kept(twice.c))
 
-    const shape = await round('wrong shape first', [{ mode: 'wrong-shape' }, { mode: 'inside' }], { result: true })
-    check('an answer of another shape is not used: the edit is tried again, and the good answer after it is', shape.requests === 2 && /Done in 2 tries — 1 earlier answer wasn’t usable/.test(shape.text) && untouchedOutside(shape.c) && shape.c.deepGreen === shape.c.deep, `${shape.requests} requests · ${line(shape.text)}`)
+    // (900×600 is one of the model's own shapes, so there is nothing else to send it: one request, then the end)
+    const shape = await round('an answer of another shape', [{ mode: 'wrong-shape' }, { mode: 'inside' }], { result: false })
+    calls.script.length = 0
+    check('an answer of another shape is not tried again when the picture already has one of the model’s shapes: one request, and the turn says what to do', shape.requests === 1 && /answered with a picture of another shape/.test(shape.text) && /Paint a smaller area, or one spot at a time/.test(shape.text) && !/Max attempts/.test(shape.text) && !(await hasVersion(p, `Version ${version + 1}`)), `${shape.requests} request · ${line(shape.text)}`)
 
     const hiccups = await round('server trouble first', [{ status: 500, message: 'Internal error encountered.', name: 'INTERNAL' }, { status: 429, message: 'Resource has been exhausted (e.g. check quota).', name: 'RESOURCE_EXHAUSTED', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '1s' }] }, { mode: 'inside' }], { result: true })
     check('HTTP 500 and 429 are waited out and retried', hiccups.requests === 3 && /Done on the first try/.test(hiccups.text) && untouchedOutside(hiccups.c), `${hiccups.requests} requests · ${line(hiccups.text)}`)
@@ -531,8 +622,13 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     const blocked = await round('refused twice', [{ block: 'PROHIBITED_CONTENT' }, { finish: 'IMAGE_SAFETY' }, { mode: 'inside' }], { result: true })
     check('a moderation block (of the prompt, then of the picture) is retried like any refusal', blocked.requests === 3 && /Done in 3 tries/.test(blocked.text) && untouchedOutside(blocked.c), `${blocked.requests} requests · ${line(blocked.text)}`)
 
-    const refused = await round('a broken request', [{ status: 400, message: 'The MASK image must match the BASE_IMAGE dimensions.', name: 'INVALID_ARGUMENT' }], { result: false })
-    check('a 400 stops the edit at once, with the API’s own message shown', refused.requests === 1 && /Request rejected \(400\)\. The MASK image must match the BASE_IMAGE dimensions\./.test(refused.text), `${refused.requests} request · ${line(refused.text)}`)
+    // A 400 with the request for a lossless answer in it is sent once more
+    // without that field (a 400 costs nothing); refused again, the edit ends
+    // with that second refusal
+    const refused = await round('a broken request', [{ status: 400, message: 'Invalid value at generation_config (first refusal).', name: 'INVALID_ARGUMENT' }, { status: 400, message: 'The MASK image must match the BASE_IMAGE dimensions.', name: 'INVALID_ARGUMENT' }], { result: false })
+    const [with400, without400] = calls.paint.slice(-2).map((c) => c.body)
+    check('a 400 is sent once more without the request for a lossless answer, and nothing else changed', refused.requests === 2 && with400.generationConfig.responseFormat?.image?.mimeType === 'IMAGE_PNG' && !('responseFormat' in without400.generationConfig) && JSON.stringify(with400.contents) === JSON.stringify(without400.contents) && JSON.stringify({ ...with400.generationConfig, responseFormat: undefined }) === JSON.stringify(without400.generationConfig), `${refused.requests} requests`)
+    check('refused again, the edit stops there, with that second refusal shown', /Request rejected \(400\)\. The MASK image must match the BASE_IMAGE dimensions\./.test(refused.text) && !/first refusal/.test(refused.text), line(refused.text))
 
     // Trying a painted edit again repeats it with the same painted area
     const turnsBefore = (await thread(p)).count
@@ -540,8 +636,33 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     const again = await finished(p, turnsBefore + 1)
     version++
     const first400 = calls.paint[calls.paint.length - 2].body.contents[0].parts, retried = calls.paint[calls.paint.length - 1].body.contents[0].parts
-    const cAgain = await compare(p, 'Original', `Version ${version}`, refused.s)
+    const cAgain = await compare(p, 'Original', `Version ${version}`, refused.s, 12, maskOf(calls.paint[calls.paint.length - 1], [0, 0, 900, 600]))
     check('"Try this edit again" repeats it with the same painted area and instruction', /Done on the first try/.test(again) && retried[1].inlineData.data === first400[1].inlineData.data && retried[2].text === first400[2].text && untouchedOutside(cAgain), line(again))
+    check('… asking for a lossless answer again (two refusals in a row were not about that)', calls.paint[calls.paint.length - 1].body.generationConfig.responseFormat?.image?.mimeType === 'IMAGE_PNG')
+
+    // Enter, with the keyboard on the page (where every brush stroke leaves it)
+    await selectVersion(p, 'Original')
+    await tool(p, 'Paint area').click()
+    await p.locator(`${DLG} textarea`).last().fill('typed first, painted second')
+    const sEnter = await paint(p, [0.3, 0.62], [0.5, 0.7])
+    const onPage = await p.evaluate(() => document.activeElement === document.body)
+    const turnsEnter = (await thread(p)).count, sentEnter = calls.paint.length
+    await p.keyboard.press('Enter')
+    const enterText = await finished(p, turnsEnter + 1)
+    version++
+    const cEnter = await compare(p, 'Original', `Version ${version}`, sEnter, 12, maskOf(calls.paint[calls.paint.length - 1], [0, 0, 900, 600]))
+    check('with the paint tool on and the keyboard on the page, Enter sends the painted edit', onPage && calls.paint.length === sentEnter + 1 && /typed first, painted second/.test(enterText) && /Done on the first try/.test(enterText) && untouchedOutside(cEnter), line(enterText))
+
+    // "Paint this area again" adds that turn's area to what is painted now
+    await selectVersion(p, 'Original')
+    await tool(p, 'Paint area').click()
+    await paint(p, [0.2, 0.2], [0.3, 0.2]); await paint(p, [0.2, 0.3], [0.3, 0.3])
+    await p.locator(`${DLG} button:has-text("Paint this area again")`).last().click(); await frame(p)
+    const added = await strokes(p)
+    await paintTool('Undo').click(); await frame(p)
+    const undone = await strokes(p)
+    check('"Paint this area again" adds the turn’s strokes to what is painted, and Undo takes them off again', added.length === 3 && near(added[0].points[0].x, 0.2, 0.01) && near(added[2].points[0].x, 0.3, 0.01) && near(added[2].points[0].y, 0.62, 0.01) && undone.length === 2 && near(undone[1].points[0].y, 0.3, 0.01), `${added.length} strokes, then ${undone.length}`)
+    await paintTool('Clear').click()
 
     // Stop
     await selectVersion(p, 'Original')
@@ -557,6 +678,37 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     for (const release of calls.hung.splice(0)) await release()
     check('Stop during the request ends the turn, with nothing added', /Stopped\./.test(stopped) && !(await hasVersion(p, `Version ${version + 1}`)) && (await applyButton(p).count()) === 1, line(stopped))
 
+    // Esc: takes back a stroke in progress, and never closes the studio over unsent paint
+    await tool(p, 'Paint area').click()
+    const vEsc = await view(p)
+    await drag(p, onScreen(vEsc, 0.3, 0.3), onScreen(vEsc, 0.5, 0.4), { hold: true })
+    const during = (await strokes(p)).length
+    await p.keyboard.press('Escape'); await frame(p)
+    const afterEsc = { open: await p.locator(DLG).count(), strokes: (await strokes(p)).length }
+    await p.mouse.move(vEsc.x + vEsc.w * 0.6, vEsc.y + vEsc.h * 0.5, { steps: 3 })
+    await p.mouse.up(); await frame(p)
+    check('Esc during a stroke takes that stroke back, and the studio stays open', during === 1 && afterEsc.open === 1 && afterEsc.strokes === 0 && (await strokes(p)).length === 0, `${during} stroke in progress → ${afterEsc.strokes}, studio ${afterEsc.open ? 'open' : 'closed'}`)
+    await p.locator(`${DLG} textarea`).last().fill('must not be sent as a painted edit')
+    await paint(p, [0.3, 0.62], [0.5, 0.7])
+    const focusAfterStroke = await p.evaluate(() => document.activeElement === document.body)
+    await p.keyboard.press('Escape'); await frame(p)
+    check('Esc with unsent paint on the picture does not close the studio: the paint and the instruction are still there', focusAfterStroke && (await p.locator(DLG).count()) === 1 && (await strokes(p)).length === 1 && (await p.locator(`${DLG} textarea`).last().inputValue()) === 'must not be sent as a painted edit')
+
+    // Paint set aside by switching to arrows: nothing goes out as an edit of the whole picture
+    await tool(p, 'Arrows').click(); await frame(p)
+    const aside = { note: await asideNote(p).innerText().catch(() => ''), applyOff: await applyButton(p).isDisabled(), paint: await p.locator(PAINT).count() }
+    const requestsAside = calls.paint.length + calls.plain.length, turnsAside = (await thread(p)).count
+    await p.locator(`${DLG} textarea`).last().press('Enter')
+    await p.waitForTimeout(300)
+    check('with something painted and the tool on arrows, Apply is off and Enter sends nothing: a note offers to go back to the paint or to discard it', aside.applyOff && aside.paint === 0 && /painted area is set aside/.test(aside.note) && /Go back to Paint area/.test(aside.note) && /discard the painted area/.test(aside.note) && calls.paint.length + calls.plain.length === requestsAside && (await thread(p)).count === turnsAside, aside.note)
+    await asideNote(p).locator('button', { hasText: 'Go back to Paint area' }).click(); await frame(p)
+    const backToPaint = { strokes: ((await strokes(p)) || []).length, applyOn: await applyButton(p).isEnabled(), note: await asideNote(p).count() }
+    await tool(p, 'Arrows').click(); await frame(p)
+    await asideNote(p).locator('button', { hasText: 'discard the painted area' }).click(); await frame(p)
+    const discarded = { note: await asideNote(p).count(), applyOn: await applyButton(p).isEnabled(), arrows: await tool(p, 'Arrows').getAttribute('aria-pressed') }
+    await tool(p, 'Paint area').click(); await frame(p)
+    check('"Go back to Paint area" brings the paint back; "discard" removes it, and arrows can then be sent', backToPaint.strokes === 1 && backToPaint.applyOn && backToPaint.note === 0 && discarded.note === 0 && discarded.applyOn && discarded.arrows === 'true' && (await strokes(p)).length === 0, JSON.stringify({ backToPaint, discarded }))
+
     // Another model: a painted area is never sent to it
     await tool(p, 'Paint area').click()
     await paint(p, [0.3, 0.62], [0.5, 0.7])
@@ -571,6 +723,16 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     await p.locator('#studio-model').selectOption(NB3)
     check('switching back brings the painted area back', ((await strokes(p)) || []).length === 1)
     await paintTool('Clear').click()
+    // Nothing actually painted (only an eraser stroke): another model then simply means arrows, for good
+    await paintTool('Eraser').click()
+    await paint(p, [0.3, 0.62], [0.5, 0.7])
+    const erasedOnly = (await strokes(p)).length
+    await p.locator('#studio-model').selectOption('gemini-nano-banana-2.1'); await frame(p)
+    const noPaintAway = { note: await asideNote(p).count(), strandedNote: /Only Nano Banana 3 can edit inside a painted area/.test(await p.locator(DLG).innerText()) }
+    await p.locator('#studio-model').selectOption(NB3); await frame(p)
+    check('with nothing actually painted, another model sets the tool to arrows for good: no note, and Nano Banana 3 again does not flip it back', erasedOnly === 1 && noPaintAway.note === 0 && !noPaintAway.strandedNote && (await tool(p, 'Arrows').getAttribute('aria-pressed')) === 'true' && (await p.locator(PAINT).count()) === 0, JSON.stringify(noPaintAway))
+    await tool(p, 'Paint area').click(); await frame(p)
+    check('… and the eraser stroke went with it', (await strokes(p)).length === 0)
 
     // Back to arrows: the arrow is where it was, and an arrow edit works as before
     await tool(p, 'Arrows').click()
@@ -583,11 +745,23 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     const arrowEdit = await finished(p, turns + 1)
     const plain = calls.plain[calls.plain.length - 1]
     check('an arrow edit still works afterwards, and is not sent as a painted one', /Done/.test(arrowEdit) && calls.paint.length === paintCalls && calls.plain.length > plainCalls && !JSON.stringify(plain.body.contents[0].parts.map((part) => Object.keys(part))).includes('imageMetadata') && /only around arrows/.test(arrowEdit), line(arrowEdit))
+
+    // Touching up hides the paint: it is not offered while the paint tool is on
+    const touchUp = p.locator(`${DLG} button:has-text("Touch up")`)
+    const withArrows = await touchUp.isEnabled()
+    await tool(p, 'Paint area').click(); await frame(p)
+    const withPaint = { disabled: await touchUp.isDisabled(), title: await touchUp.getAttribute('title') }
+    await tool(p, 'Arrows').click(); await frame(p)
+    check('touch-up is offered with arrows and not while the paint tool is on, with the reason given', withArrows && withPaint.disabled && /Switch to Arrows/.test(withPaint.title) && (await touchUp.isEnabled()), withPaint.title)
+    // … and with nothing painted Esc closes the studio as it always has
+    await p.evaluate(() => document.activeElement?.blur())
+    await p.keyboard.press('Escape'); await frame(p)
+    check('with nothing painted, Esc closes the studio', (await p.locator(DLG).count()) === 0)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await p.close()
   }
 
-  // ---- 2. A 4096×4096 picture: a part of it is sent, at its own resolution
+  // ---- 2. A 4096×4096 picture: a part of it is sent, at its own resolution, in one of the model's own 2K sizes
   {
     const kase = 'A-4k__mild', first = b64(kase, 'orig.png')
     const { p, calls, errors } = await open(browser, helper, first, { kase })
@@ -596,39 +770,68 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
       window.__longest = 0
       new PerformanceObserver((list) => { for (const e of list.getEntries()) window.__longest = Math.max(window.__longest, e.duration) }).observe({ entryTypes: ['longtask'] })
     })
-    await tool(p, 'Paint area').click()
-    const stroke = await paint(p, [0.3, 0.6], [0.42, 0.63])
-    await p.evaluate(() => (window.__longest = 0))
-    const said = await apply(p, 'make this patch green')
-    const longest = await p.evaluate(() => window.__longest)
-    const sent = calls.paint[0]
-    const parts = sent.body.contents[0].parts
-    const measured = await helper.evaluate((a) => window.tools.sent(a), { base: parts[0].inlineData.data, baseMime: parts[0].inlineData.mimeType, mask: parts[1].inlineData.data, maskMime: 'image/png', stroke, picture: [4096, 4096], original: first })
-    const [bw, bh] = measured.base
-    check('a 4K picture is not sent whole: the base image is within the limits (512 a side, 2048×2048 pixels, 8:1)', Math.min(bw, bh) >= 512 && bw * bh <= 2048 * 2048 && Math.max(bw, bh) <= 4096 && Math.max(bw / bh, bh / bw) <= 8 && bw * bh < 4096 * 4096, `${bw}×${bh}`)
-    check('… sent as a PNG, with a mask of exactly its size, pure black and white, white where the brush went', parts[0].inlineData.mimeType === 'image/png' && measured.mask.join() === measured.base.join() && measured.impure === 0 && measured.white > 0 && measured.wrong === 0, `mask ${measured.mask.join('×')}, ${measured.white} white, ${measured.wrong} on the wrong side`)
-    check('… and is a part of the picture at its own resolution, pixel for pixel', Boolean(measured.origin) && measured.baseDiffers === 0, measured.origin ? `cut at ${measured.origin.join(',')}, ${measured.baseDiffers} pixels differ` : 'not found in the picture')
-    const [x0, y0, x1, y1] = measured.box
-    const room = [x0, y0, bw - x1, bh - y1], quarter = [(x1 - x0) / 4, (y1 - y0) / 4, (x1 - x0) / 4, (y1 - y0) / 4]
-    check('… holding the painted area with at least a quarter of its size around it on every side', room.every((v, i) => v >= quarter[i]), `paint ${x1 - x0}×${y1 - y0}, room left/top/right/bottom ${room.join('/')}`)
-    check('a 2K answer is asked for (the part sent is 2K-sized)', sent.body.generationConfig.imageConfig.imageSize === '2K' && sent.url === ENDPOINT)
-    const c = await compare(p, 'Original', 'Version 1', stroke)
-    check('the kept version is 4096×4096, a lossless PNG, identical to the source everywhere outside the paint', /Done on the first try/.test(said) && untouchedOutside(c) && c.result.join() === '4096,4096', kept(c))
-    check('… and the answer inside it, pixel for pixel past the blend', c.deep > 10000 && c.deepGreen === c.deep, kept(c))
-    check('the page was never held up for long while the 4K edit was made', longest < 1000, `longest task ${Math.round(longest)}ms`)
+    // One painted edit from the original: what the app said it would send, what it sent, what it kept
+    let version = 0
+    const edit = async (label, brush, from, to, script = []) => {
+      await selectVersion(p, 'Original')
+      await tool(p, 'Paint area').click()
+      await brushButton(p, brush).click()
+      const stroke = await paint(p, from, to)
+      await p.locator(`${DLG} textarea`).last().fill(label)
+      const plan = await planOf(p), ahead = await saidAhead(p), applyOn = await applyButton(p).isEnabled()
+      calls.script.push(...script)
+      const at = calls.paint.length
+      await p.evaluate(() => (window.__longest = 0))
+      const text = await apply(p, label)
+      const longest = await p.evaluate(() => window.__longest)
+      const sent = calls.paint[at], parts = sent.body.contents[0].parts
+      const exact = plan.sendWidth === plan.width && plan.sendHeight === plan.height
+      const measured = await helper.evaluate((a) => window.tools.sent(a), { base: parts[0].inlineData.data, baseMime: parts[0].inlineData.mimeType, mask: parts[1].inlineData.data, maskMime: 'image/png', stroke, picture: [4096, 4096], ...(exact ? { original: first } : {}) })
+      version++
+      const c = await compare(p, 'Original', `Version ${version}`, stroke, exact ? 12 : 48, maskOf(sent, [plan.x, plan.y, plan.width, plan.height]))
+      return { stroke, plan, ahead, applyOn, text, longest, sent, parts, measured, c, exact, requests: calls.paint.length - at }
+    }
+    const size = (m) => m.base.join('x')
 
-    // Too much painted to send at full size: sent smaller, and said so
-    await selectVersion(p, 'Original')
-    await tool(p, 'Paint area').click()
-    await brushButton(p, 'L').click()
-    const wide = await paint(p, [0.12, 0.12], [0.88, 0.88])
-    const wideText = await apply(p, 'a very large area')
-    const wideSent = calls.paint[1].body.contents[0].parts
-    const wideMeasured = await helper.evaluate((a) => window.tools.sent(a), { base: wideSent[0].inlineData.data, baseMime: wideSent[0].inlineData.mimeType, mask: wideSent[1].inlineData.data, maskMime: 'image/png', stroke: wide, picture: [4096, 4096] })
-    const cw = await compare(p, 'Original', 'Version 2', wide, 48)
-    check('a painted area too large for the limits is sent smaller, still within them', wideMeasured.base[0] * wideMeasured.base[1] <= 2048 * 2048 && Math.min(...wideMeasured.base) >= 512 && wideMeasured.mask.join() === wideMeasured.base.join() && wideMeasured.impure === 0, `${wideMeasured.base.join('×')}`)
-    check('… the result is still the picture’s own size and identical outside the paint', untouchedOutside(cw) && cw.result.join() === '4096,4096' && cw.deepNear === cw.deep, kept(cw))
-    check('… and the turn says the painted part is softer for it', /went smaller: the painted part is a little softer/.test(wideText))
+    const small = await edit('make this patch green', 'M', [0.3, 0.6], [0.42, 0.63])
+    const [bw, bh] = small.measured.base
+    check('a 4K picture is not sent whole: the base image is within the limits (512 a side, 8:1, 4096 patches of 32 px)', withinLimits(bw, bh) && bw * bh < 4096 * 4096, `${bw}×${bh}, ${patches(bw, bh)} patches`)
+    check('… cut in one of the model’s own 2K sizes, as the app said before Apply', MODEL_2K.includes(size(small.measured)) && small.plan.sendWidth === bw && small.plan.sendHeight === bh && small.exact && !small.plan.whole, `${size(small.measured)}, planned ${JSON.stringify(small.plan)}`)
+    check('… sent as a PNG, with a mask of exactly its size, pure black and white, white where the brush went', small.parts[0].inlineData.mimeType === 'image/png' && small.measured.mask.join() === small.measured.base.join() && small.measured.impure === 0 && small.measured.white > 0 && small.measured.wrong === 0, `mask ${small.measured.mask.join('×')}, ${small.measured.white} white, ${small.measured.wrong} on the wrong side`)
+    check('… and is a part of the picture at its own resolution, pixel for pixel, from where the plan said', Boolean(small.measured.origin) && small.measured.baseDiffers === 0 && small.measured.origin.join() === `${small.plan.x},${small.plan.y}`, small.measured.origin ? `cut at ${small.measured.origin.join(',')}, ${small.measured.baseDiffers} pixels differ` : 'not found in the picture')
+    const [x0, y0, x1, y1] = small.measured.box
+    const room = [x0, y0, bw - x1, bh - y1]
+    check('… holding the painted area with room around it on every side', room.every((v) => v >= 24), `paint ${x1 - x0}×${y1 - y0}, room left/top/right/bottom ${room.join('/')}`)
+    check('a 2K answer is asked for (the part sent has more than 1024×1024 pixels)', small.sent.body.generationConfig.imageConfig.imageSize === '2K' && small.sent.url === ENDPOINT)
+    check('the kept version is 4096×4096, a lossless PNG, and not one pixel that is black in the mask that was sent has changed', /Done on the first try/.test(small.text) && untouchedOutside(small.c) && small.c.stray === 0 && small.c.result.join() === '4096,4096', kept(small.c))
+    check('… and the answer inside it, pixel for pixel past the blend', small.c.deep > 10000 && small.c.deepGreen === small.c.deep, kept(small.c))
+    check('nothing is said about softness, before or after', small.ahead === '' && !/softer/.test(small.text))
+    check('the page was never held up for long while the 4K edit was made', small.longest < 1000, `longest task ${Math.round(small.longest)}ms`)
+
+    // Full size before smaller: an area some 1800 px across still fits a
+    // 2048×2048 cut, with less room around it, and is not made smaller
+    const mid = await edit('a larger area, still at full size', 'M', [0.3, 0.3], [0.65, 0.65])
+    const [mx0, my0, mx1, my1] = mid.measured.box
+    check('an area about 1800 px across goes at full size too: a 2048×2048 cut of the picture’s own pixels', size(mid.measured) === '2048x2048' && mid.exact && mid.measured.baseDiffers === 0 && mx1 - mx0 > 1700 && my1 - my0 > 1700, `${size(mid.measured)}, paint ${mx1 - mx0}×${my1 - my0}, ${mid.measured.baseDiffers} pixels differ`)
+    check('… with nothing said about softness, and the same guarantee', mid.ahead === '' && !/softer/.test(mid.text) && untouchedOutside(mid.c) && mid.c.stray === 0 && mid.c.deepGreen === mid.c.deep, kept(mid.c))
+
+    // A long band: the model's 2K size that leaves the most room around it
+    const band = await edit('a long band', 'M', [0.2, 0.5], [0.75, 0.5])
+    const [cw, ch] = band.measured.base
+    check('a long painted band is cut in another of the model’s 2K sizes, at full size and within the limits', MODEL_2K.includes(size(band.measured)) && cw !== ch && withinLimits(cw, ch) && band.exact && band.measured.baseDiffers === 0 && band.measured.origin?.join() === `${band.plan.x},${band.plan.y}`, `${size(band.measured)}, ${patches(cw, ch)} patches, cut at ${band.measured.origin?.join(',')}`)
+    check('… kept to the same guarantee', untouchedOutside(band.c) && band.c.stray === 0 && band.c.deepGreen === band.c.deep && !/softer/.test(band.text), kept(band.c))
+
+    // A real change outside the paint is still noticed on a cut part
+    const all = await edit('an answer that differs everywhere', 'M', [0.3, 0.6], [0.42, 0.63], [{ mode: 'everywhere' }])
+    check('an answer that changed the whole part: nothing outside the mask is taken, and the turn says the model changed things there', untouchedOutside(all.c) && all.c.stray === 0 && /changed things outside the painted area too — those were not taken/.test(all.text), kept(all.c))
+
+    // Too much painted to send at full size: said before Apply, sent smaller, and said again after
+    const wide = await edit('a very large area', 'L', [0.12, 0.12], [0.88, 0.88])
+    const share = Math.round((wide.plan.sendWidth / wide.plan.width) * 100)
+    check('a painted area that fits no cut at full size: a line by Apply says so before anything is spent, with the size it will go at, and Apply stays on', wide.applyOn && new RegExp(`sent at ${share}% of its size`).test(wide.ahead) && /come back softer/.test(wide.ahead) && /Painting less — or spots that are far apart one at a time/.test(wide.ahead) && share < 100, wide.ahead)
+    check('… it is then sent in one of the model’s 2K sizes, within the limits, as planned', MODEL_2K.includes(size(wide.measured)) && withinLimits(...wide.measured.base) && wide.measured.base.join() === `${wide.plan.sendWidth},${wide.plan.sendHeight}` && wide.measured.mask.join() === wide.measured.base.join() && wide.measured.impure === 0 && wide.requests === 1, `${size(wide.measured)} for a part of ${wide.plan.width}×${wide.plan.height}`)
+    check('… the result is still the picture’s own size, and nothing changed where the mask that was sent (enlarged) is black', untouchedOutside(wide.c) && wide.c.stray === 0 && wide.c.result.join() === '4096,4096' && wide.c.deepNear === wide.c.deep, kept(wide.c))
+    check('… and the turn says the painted part is softer, and by how much', new RegExp(`sent at ${share}% size, so the painted part is softer`).test(wide.text), wide.text.split('\n').find((l) => /softer/.test(l)) || 'no note')
     check('no page errors', errors.length === 0, errors.join(' | '))
     await p.close()
   }
@@ -644,7 +847,7 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     const held = await p.evaluate(async (DLG) => { const i = [...document.querySelectorAll(`${DLG} section img`)].find((i) => i.alt === 'Original'); const blob = await (await fetch(i.dataset.full || i.src)).blob(); const bytes = new Uint8Array(await blob.arrayBuffer()); let s = ''; for (let at = 0; at < bytes.length; at += 0x8000) s += String.fromCharCode(...bytes.subarray(at, at + 0x8000)); return { type: blob.type, data: btoa(s) } }, DLG)
     const measured = await helper.evaluate((a) => window.tools.sent(a), { base: parts[0].inlineData.data, baseMime: parts[0].inlineData.mimeType, mask: parts[1].inlineData.data, maskMime: 'image/png', stroke, picture: [900, 600] })
     check('a picture held as JPEG is sent whole as its own bytes, with a PNG mask of its size', held.type === 'image/jpeg' && parts[0].inlineData.mimeType === 'image/jpeg' && parts[0].inlineData.data === held.data && parts[1].inlineData.mimeType === 'image/png' && measured.mask.join() === '900,600' && measured.impure === 0 && measured.wrong === 0, `${parts[0].inlineData.mimeType}, mask ${measured.mask.join('×')}`)
-    const c = await compare(p, 'Original', 'Version 1', stroke)
+    const c = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(calls.paint[0], [0, 0, 900, 600]))
     const download = await p.locator(`${DLG} button:has-text("Download Version 1")`).getAttribute('title')
     check('the result is held as a lossless PNG, identical to the JPEG’s pixels outside the paint, and downloads as JPG', /Done/.test(said) && untouchedOutside(c) && c.deepGreen === c.deep && /JPG/.test(download), `${kept(c)} · ${download}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
@@ -716,9 +919,198 @@ const untouchedOutside = (c) => c.png && c.type === 'image/png' && c.result[0] =
     await tool(p, 'Paint area').click()
     const stroke = await paint(p, [0.3, 0.3], [0.5, 0.4])
     const said = await apply(p, 'make it green')
-    const c = await compare(p, 'Original', 'Version 1', stroke)
+    const c = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(calls.paint[0], [0, 0, 900, 600]))
     check('without background threads a painted edit is made all the same, to the same guarantee', /Done on the first try/.test(said) && calls.paint.length === 1 && untouchedOutside(c) && c.deepGreen === c.deep, kept(c))
     check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+
+  // ---- 8. A model that answers in a shape of its own: never retried blindly
+  {
+    // (a) The picture already has one of the model's shapes, and the answer
+    // is always another: with 50 tries allowed, at most 2 requests are spent
+    const kase = 'C-remove-spoon__mild'
+    const { p, calls, errors } = await open(browser, helper, b64(kase, 'orig.png'), { kase, settings: { attemptsCap: 50 } })
+    calls.always = { mode: 'fixed', size: [1344, 756] }
+    await tool(p, 'Paint area').click()
+    await paint(p, [0.3, 0.3], [0.5, 0.4])
+    const text = await apply(p, 'answered 1344×756 every time')
+    check('a model that always answers 1344×756 to a 900×600 picture costs at most 2 requests (50 tries were allowed)', calls.paint.length >= 1 && calls.paint.length <= 2, `${calls.paint.length} request(s)`)
+    check('… and the turn says what happened and what to try — not to raise Max attempts', /answered with a picture of another shape than it was sent/.test(text) && /Paint a smaller area, or one spot at a time/.test(text) && !/Max attempts/.test(text) && !/Key 1/.test(text) && !(await hasVersion(p, 'Version 1')), text.split('\n').find((l) => /shape/.test(l)) || text.slice(0, 160))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+  {
+    // (b) A picture of a free shape (1000×700), and a model that answers in
+    // the nearest of its own shapes: the first answer does not fit, the edit
+    // is planned again in the model's shapes and sent once more, and from
+    // then on the page plans that way from the start
+    const first = await helper.evaluate(() => window.tools.small(1000, 700))
+    const { p, calls, errors } = await open(browser, helper, first)
+    calls.always = { mode: 'model-shape' }
+    const docShape = (w, h) => MODEL_2K.some((d) => { const [a, b] = d.split('x').map(Number); return Math.abs(w / h / (a / b) - 1) < 0.004 })
+    await tool(p, 'Paint area').click()
+    const stroke = await paint(p, [0.3, 0.3], [0.5, 0.4])
+    const before = await planOf(p)
+    const text = await apply(p, 'a free shape, first time')
+    const sizes = []
+    for (const call of calls.paint) sizes.push(await sizeOfPart(helper, call.body.contents[0].parts[0]))
+    check('the first request sends the picture whole, as planned (nothing was known about the model’s shapes yet)', before.whole && sizes[0]?.join() === '1000,700', `${sizes[0]?.join('×')}`)
+    check('its answer came in another shape: one more request, with a part in one of the model’s own shapes, at its own size', calls.paint.length === 2 && docShape(...sizes[1]) && !docShape(...sizes[0]) && sizes[1][0] <= 1000 && sizes[1][1] <= 700, sizes.map((z) => z.join('×')).join(' then '))
+    const c = await compare(p, 'Original', 'Version 1', stroke, 48)
+    check('… whose answer fits: the edit is done, identical outside the paint, the answer inside, nothing said about softness', /Done on the first try/.test(text) && untouchedOutside(c) && c.deepNear === c.deep && !/softer/.test(text), kept(c))
+    // The same stroke again: planned in the model's shapes from the start now
+    await selectVersion(p, 'Original')
+    await tool(p, 'Paint area').click()
+    const again = await paint(p, [0.3, 0.3], [0.5, 0.4])
+    const learned = await planOf(p)
+    const text2 = await apply(p, 'a free shape, second time')
+    const size3 = await sizeOfPart(helper, calls.paint[2].body.contents[0].parts[0])
+    const c2 = await compare(p, 'Original', 'Version 2', again, 48, maskOf(calls.paint[2], [learned.x, learned.y, learned.width, learned.height]))
+    check('the next painted edit on the page is planned in the model’s shapes from the start: one request, the same part as before', calls.paint.length === 3 && !learned.whole && docShape(learned.width, learned.height) && size3.join() === `${learned.sendWidth},${learned.sendHeight}` && size3.join() === sizes[1].join() && /Done on the first try/.test(text2), `${size3.join('×')}, planned ${JSON.stringify(learned)}`)
+    check('… kept to the same guarantee, exactly by the mask that was sent', untouchedOutside(c2) && c2.stray === 0 && c2.deepNear === c2.deep, kept(c2))
+    // Painted almost everywhere: no part in one of the model's shapes holds it — said before anything is sent
+    await selectVersion(p, 'Original')
+    await tool(p, 'Paint area').click()
+    await brushButton(p, 'L').click()
+    await paint(p, [0.05, 0.5], [0.95, 0.5])
+    await paint(p, [0.5, 0.08], [0.5, 0.92])
+    await p.locator(`${DLG} textarea`).last().fill('too much for any of its shapes')
+    const tooMuch = { plan: await planOf(p), text: await p.locator(DLG).innerText(), applyOff: await applyButton(p).isDisabled() }
+    check('an area no part in the model’s shapes can hold: said in plain words by Apply, which stays off', Boolean(tooMuch.plan?.problem) && /paint a smaller area, or one spot at a time/.test(tooMuch.text) && tooMuch.applyOff && calls.paint.length === 3, tooMuch.plan?.problem)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+  {
+    // (c) A free shape (1200×1000) and a model whose answers never fit, not
+    // even to a part in one of its own shapes: two requests, then the end
+    const first = await helper.evaluate(() => window.tools.small(1200, 1000))
+    const { p, calls, errors } = await open(browser, helper, first, { settings: { attemptsCap: 50 } })
+    calls.always = { mode: 'wrong-shape' }
+    await tool(p, 'Paint area').click()
+    await paint(p, [0.3, 0.3], [0.5, 0.4])
+    const text = await apply(p, 'never the right shape')
+    const sizes = []
+    for (const call of calls.paint) sizes.push(await sizeOfPart(helper, call.body.contents[0].parts[0]))
+    check('answers that never fit cost exactly 2 requests: the picture as it is, then a part in one of the model’s shapes', calls.paint.length === 2 && sizes[0].join() === '1200,1000' && sizes[1].join() !== '1200,1000', sizes.map((z) => z.join('×')).join(' then '))
+    check('… and the edit ends there, saying what happened and what to try', /another shape than it was sent — also when it was sent a part in one of its own shapes/.test(text) && /Paint a smaller area, or one spot at a time/.test(text) && !/Max attempts/.test(text) && !(await hasVersion(p, 'Version 1')), text.split('\n').find((l) => /shape/.test(l)) || text.slice(0, 160))
+    check('a 1200×1000 picture (more than 1024×1024 pixels) asks for a 2K answer, so the answer is not smaller than what was sent', calls.paint[0].body.generationConfig.imageConfig.imageSize === '2K')
+    await tool(p, 'Paint area').click()
+    await paint(p, [0.3, 0.3], [0.5, 0.4])
+    check('nothing was learned from answers that never fitted: the next edit is planned as before', (await planOf(p))?.whole === true)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+
+  // ---- 9. The request for a lossless answer, where the API does not take it
+  {
+    const kase = 'C-remove-spoon__mild'
+    const { p, calls, errors } = await open(browser, helper, b64(kase, 'orig.png'), { kase })
+    await tool(p, 'Paint area').click()
+    const stroke = await paint(p, [0.3, 0.3], [0.5, 0.4])
+    calls.script.push({ status: 400, message: 'Invalid JSON payload received. Unknown name "responseFormat" at \'generation_config\': Cannot find field.', name: 'INVALID_ARGUMENT' })
+    const text = await apply(p, 'refused with the field, taken without')
+    const [one, two] = calls.paint.map((c) => c.body.generationConfig)
+    const c = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(calls.paint[1], [0, 0, 900, 600]))
+    check('refused with HTTP 400 while asking for a lossless answer: sent once more without that field, and the edit is done', calls.paint.length === 2 && one.responseFormat?.image?.mimeType === 'IMAGE_PNG' && !('responseFormat' in two) && /Done on the first try/.test(text) && untouchedOutside(c) && c.deepGreen === c.deep, `${calls.paint.length} requests · ${text.split('\n').find((l) => /Done|rejected/.test(l))}`)
+    await selectVersion(p, 'Original')
+    await tool(p, 'Paint area').click()
+    await paint(p, [0.3, 0.6], [0.5, 0.7])
+    const text2 = await apply(p, 'the next edit')
+    check('… and for the rest of the page’s life the field is not sent again: the next edit is one request without it', calls.paint.length === 3 && !('responseFormat' in calls.paint[2].body.generationConfig) && /Done on the first try/.test(text2), `${calls.paint.length - 2} request`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+
+  // ---- 10. The limits, counted in patches: Google's own 8:1 2K size goes whole, and a single dab of the finest brush counts
+  {
+    const first = await helper.evaluate(() => window.tools.small(5632, 704))
+    const { p, calls, errors } = await open(browser, helper, first)
+    await tool(p, 'Paint area').click()
+    await brushButton(p, 'XS').click()
+    const v = await view(p)
+    const at = onScreen(v, 0.9, 0.5)
+    await p.mouse.click(at.x, at.y); await frame(p)
+    const dab = (await strokes(p))[0]
+    await p.locator(`${DLG} textarea`).last().fill('one dab of the finest brush')
+    const plan = await planOf(p)
+    check('on a 5632×704 picture a single dab of the finest brush counts as painted: Apply is on', dab?.points.length === 1 && dab.r === BRUSH.XS && (await applyButton(p).isEnabled()) && Boolean(plan) && !plan.problem, JSON.stringify(plan))
+    const text = await apply(p, 'one dab of the finest brush')
+    const parts = calls.paint[0].body.contents[0].parts
+    const measured = await helper.evaluate((a) => window.tools.sent(a), { base: parts[0].inlineData.data, baseMime: parts[0].inlineData.mimeType, mask: parts[1].inlineData.data, maskMime: 'image/png', stroke: dab, picture: [5632, 704] })
+    check('a 5632×704 picture (176×22 patches, 8:1) is within the limits: sent whole, as its own bytes, not made smaller', plan.whole && parts[0].inlineData.data === first && measured.mask.join() === '5632,704' && measured.white > 0 && measured.impure === 0 && withinLimits(5632, 704), `mask ${measured.mask.join('×')}, ${measured.white} white`)
+    const c = await compare(p, 'Original', 'Version 1', dab, 12, maskOf(calls.paint[0], [0, 0, 5632, 704]))
+    check('… and the dab is edited: only pixels white in the mask changed', /Done on the first try/.test(text) && untouchedOutside(c) && c.stray === 0 && c.changed > 0 && c.changed <= measured.white, kept(c))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+  {
+    // Over the limits, with no room for any of the model's 2K sizes: a cut of its own shape, at full size
+    const first = await helper.evaluate(() => window.tools.small(3000, 1500))
+    const { p, calls, errors } = await open(browser, helper, first)
+    await tool(p, 'Paint area').click()
+    const stroke = await paint(p, [0.4, 0.4], [0.5, 0.5])
+    const plan = await planOf(p), ahead = await saidAhead(p)
+    const text = await apply(p, 'a cut of a free shape')
+    const size = await sizeOfPart(helper, calls.paint[0].body.contents[0].parts[0])
+    check('a 3000×1500 picture (over the limits, too small for the model’s 2K sizes) is cut at full size, within the patch budget', !plan.whole && plan.sendWidth === plan.width && plan.sendHeight === plan.height && size.join() === `${plan.width},${plan.height}` && withinLimits(...size) && !MODEL_2K.includes(size.join('x')) && ahead === '', `${size.join('×')}, ${patches(...size)} patches`)
+    const c = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(calls.paint[0], [plan.x, plan.y, plan.width, plan.height]))
+    check('… and kept to the same guarantee', /Done on the first try/.test(text) && untouchedOutside(c) && c.stray === 0 && c.deepGreen === c.deep && !/softer/.test(text), kept(c))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+
+  // ---- 11. "The model changed things outside the painted area" is not said when it did not
+  {
+    // 4K line art: the small copies the comparison is made on must be made the same way
+    const first = await helper.evaluate(() => window.tools.lineart(4096, 4096))
+    const { p, calls, errors } = await open(browser, helper, first)
+    const edit = async (label, brush, from, to, mode) => {
+      await selectVersion(p, 'Original')
+      await tool(p, 'Paint area').click()
+      await brushButton(p, brush).click()
+      await paint(p, from, to)
+      const plan = await planOf(p)
+      calls.script.push({ mode })
+      return { plan, text: await apply(p, label) }
+    }
+    const spot = await edit('a small spot, answered as JPEG', 'M', [0.41, 0.37], [0.47, 0.4], 'jpeg')
+    check('4K line art, a part cut at its own size, answered exactly as sent (as a JPEG): no note about changes outside', /Done on the first try/.test(spot.text) && spot.plan.sendWidth === spot.plan.width && !/outside the painted area too/.test(spot.text) && /Only the painted area was taken/.test(spot.text), spot.text.split('\n').find((l) => /painted area/.test(l) && !/make|spot/.test(l)))
+    const large = await edit('a large area, sent smaller', 'L', [0.25, 0.3], [0.75, 0.7], 'inside')
+    check('4K line art, a part sent smaller, answered exactly as sent: no note about changes outside either', /Done on the first try/.test(large.text) && large.plan.sendWidth < large.plan.width && !/outside the painted area too/.test(large.text) && /Only the painted area was taken/.test(large.text))
+    const all = await edit('really changed everywhere', 'M', [0.41, 0.37], [0.47, 0.4], 'everywhere')
+    check('… and a real change outside the paint is still reported on it', /changed things outside the painted area too — those were not taken/.test(all.text))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+  {
+    // A picture with transparency: compared as shown, so clear pixels (whose stored colour a canvas does not keep) do not count
+    const first = await helper.evaluate(() => window.tools.clear(900, 600))
+    const { p, calls, errors } = await open(browser, helper, first)
+    await tool(p, 'Paint area').click()
+    const stroke = await paint(p, [0.2, 0.3], [0.8, 0.4])
+    const text = await apply(p, 'a picture with clear parts')
+    const c = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(calls.paint[0], [0, 0, 900, 600]))
+    check('a picture with transparency, answered as sent: no note about changes outside, and nothing outside the mask changed', /Done on the first try/.test(text) && !/outside the painted area too/.test(text) && /Only the painted area was taken/.test(text) && untouchedOutside(c) && c.stray === 0, kept(c))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+
+  // ---- 12. The tool switch covers no part of the picture, at fit or zoomed all the way in, at three window sizes
+  for (const [width, height] of [[1440, 950], [1280, 720], [820, 1100]]) {
+    const kase = 'C-remove-spoon__mild'
+    const { p, errors } = await open(browser, helper, b64(kase, 'orig.png'), { kase, viewport: { width, height } })
+    const fit = await underSwitch(p)
+    for (let i = 0; i < 20 && !(await zoomButton(p, 'Zoom in').isDisabled()); i++) await zoomButton(p, 'Zoom in').click()
+    await frame(p)
+    await p.evaluate((sel) => { const pane = document.querySelector(sel); pane.scrollLeft = 0; pane.scrollTop = 0 }, STAGE)
+    await frame(p)
+    const zoomed = await underSwitch(p)
+    // A click near the picture's very corner reaches the picture
+    const corner = await view(p)
+    await p.mouse.click(corner.x + 60, corner.y + 8); await frame(p)
+    check(`${width}×${height}: the tool switch covers none of the picture at fit or at maximum zoom scrolled to the top-left, and a click by the corner places an arrow`, !fit.overStage && fit.blocked === 0 && !zoomed.overStage && zoomed.blocked === 0 && (await arrowsShown(p)) === 1, `fit ${JSON.stringify(fit)}, zoomed ${JSON.stringify(zoomed)}`)
+    check(`${width}×${height}: no page errors`, errors.length === 0, errors.join(' | '))
     await p.close()
   }
 

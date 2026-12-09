@@ -302,6 +302,17 @@ export function useEditStudio({ settings, references, onResult }: Options) {
                 ),
             },
           )
+          if (finished && editor.problem && delivered === 0) {
+            // (the model won't keep to the shape it is sent: said as it is,
+            // not as a key that failed)
+            finishTurn({
+              status: 'error',
+              attempts: finished.attempts,
+              lastFailure: finished.lastFailure,
+              errorMessage: editor.problem,
+            })
+            return
+          }
           report(finished)
           return
         }
