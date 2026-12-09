@@ -243,6 +243,7 @@ function App() {
           key={studio.openSession.id}
           session={studio.openSession}
           settings={settings}
+          onUpdateSettings={update}
           referenceCount={references.length}
           runState={studio.runState}
           isRunning={studio.isRunning}

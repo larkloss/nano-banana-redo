@@ -77,6 +77,31 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
     const edit = requests[requests.length - 1] || {}
     const parts = edit.body?.contents?.[0]?.parts || []
     check('an edit goes to it, with the picture attached', requests.length === 2 && edit.model === NEWEST && parts.some((part) => part.inlineData), `${requests.length} requests, ${edit.model}`)
+
+    // The thinking level is the user's choice on this model, in the studio
+    // and on the main page alike (one setting)
+    const thinking = p.locator('[role=dialog] #studio-thinking')
+    const levels = await thinking.locator('option').evaluateAll((all) => all.map((o) => o.value))
+    check('the studio offers the three thinking levels, on "high" to begin with', levels.join(',') === 'minimal,medium,high' && (await thinking.inputValue()) === 'high', levels.join(','))
+    await thinking.selectOption('medium')
+    await p.locator('[role=dialog] textarea').last().fill('and a little brighter')
+    await p.click('[role=dialog] button:has-text("Apply edit")')
+    await p.waitForFunction((n) => (document.querySelector('[role=dialog]').innerText.match(/Done in|Done on/g) || []).length >= n, 2, { timeout: 60000 })
+    const second = requests[requests.length - 1] || {}
+    check('an edit is asked at the level picked there', requests.length === 3 && second.body?.generationConfig?.thinkingConfig?.thinkingLevel === 'MEDIUM', JSON.stringify(second.body?.generationConfig?.thinkingConfig))
+    await p.locator('[role=dialog] #studio-model').selectOption(BEFORE)
+    check('the choice is not offered for a model that does not have it in this app', (await p.locator('[role=dialog] #studio-thinking').count()) === 0)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector('[role=dialog]', { state: 'detached' })
+    const chip = (label) => p.locator('aside button, button').filter({ hasText: new RegExp(`^${label}$`) }).first()
+    // (settings are written half a second after they were last touched)
+    await p.waitForFunction(() => /"thinkingLevel":"medium"/.test(localStorage.getItem('nbr.settings.v1')), null, { timeout: 5000 }).catch(() => undefined)
+    const shown = { chip: await chip('Medium').getAttribute('class'), stored: await p.evaluate(() => localStorage.getItem('nbr.settings.v1')) }
+    check('the main page shows the same choice, and it is remembered', /border-blue-500/.test(shown.chip) && /"thinkingLevel":"medium"/.test(shown.stored), (shown.stored.match(/"thinkingLevel":"[a-z]*"/) || ['not stored'])[0])
+    await chip('Minimal').click()
+    await generate(p, 4)
+    const third = requests[requests.length - 1] || {}
+    check('a picture is generated at the level picked on the main page', third.model === NEWEST && third.body?.generationConfig?.thinkingConfig?.thinkingLevel === 'MINIMAL', JSON.stringify(third.body?.generationConfig?.thinkingConfig))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await p.close()
   }
@@ -84,8 +109,9 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
     // Someone who had picked the model before it: their choice stays
     const { p, requests } = await open(browser, picture, { modelId: BEFORE })
     check('a saved choice of the earlier model is kept', (await menu(p).inputValue()) === BEFORE)
+    check('which has no thinking choice on the main page', (await p.locator('button').filter({ hasText: /^Minimal$/ }).count()) === 0)
     await generate(p, 1)
-    check('and that model is the one asked', requests[0]?.model === BEFORE, String(requests[0]?.model))
+    check('and that model is the one asked, at "high" as before', requests[0]?.model === BEFORE && requests[0]?.body?.generationConfig?.thinkingConfig?.thinkingLevel === 'HIGH', `${requests[0]?.model} ${JSON.stringify(requests[0]?.body?.generationConfig?.thinkingConfig)}`)
     await menu(p).selectOption(NEWEST)
     await generate(p, 2)
     check('picking the newest model in the menu switches to it', requests[1]?.model === NEWEST, String(requests[1]?.model))

@@ -23,11 +23,16 @@ export type XaiQuality = 'low' | 'medium'
 // Gemini Omni video output resolution; 360p is the cheap/fast draft tier
 export type OmniResolution = '360p' | '720p' | '1080p' | '4k'
 
+// How hard an image model thinks before it draws, on the models that let it
+// be chosen (Nano Banana 3). Google's own default is 'medium'.
+export type ThinkingChoice = 'minimal' | 'medium' | 'high'
+
 export interface Settings {
   modelId: string
   systemInstruction: string
   aspectRatio: AspectRatio
   imageSize: ImageSize
+  thinkingLevel: ThinkingChoice
   xaiResolution: XaiResolution
   xaiQuality: XaiQuality
   omniResolution: OmniResolution

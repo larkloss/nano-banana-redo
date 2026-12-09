@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS: Settings = {
   systemInstruction: '',
   aspectRatio: 'auto',
   imageSize: '1K',
+  thinkingLevel: 'high',
   xaiResolution: '1k',
   xaiQuality: 'medium',
   omniResolution: '720p',
@@ -48,6 +49,7 @@ export function normalizeSettings(raw: unknown): Settings {
     parsed.aspectRatio = 'auto'
   }
   if (!['1K', '2K', '4K'].includes(parsed.imageSize)) parsed.imageSize = '1K'
+  if (!['minimal', 'medium', 'high'].includes(parsed.thinkingLevel)) parsed.thinkingLevel = 'high'
   if (parsed.xaiResolution !== '2k') parsed.xaiResolution = '1k'
   if (parsed.xaiQuality !== 'low') parsed.xaiQuality = 'medium'
   if (!['360p', '720p', '1080p', '4k'].includes(parsed.omniResolution)) parsed.omniResolution = '720p'

@@ -1,4 +1,4 @@
-import type { Provider } from '../types'
+import type { Provider, ThinkingChoice } from '../types'
 
 export interface ModelInfo {
   id: string
@@ -10,6 +10,9 @@ export interface ModelInfo {
   output: 'image' | 'video'
   supportsImageSize: boolean
   supportsThinking: boolean
+  // The thinking levels the user chooses between, where the choice is
+  // offered. Without it a model that thinks is asked for 'high'.
+  thinkingLevels?: readonly ThinkingChoice[]
   // Google Search / Image Search grounding tools (Nano Banana 3 and 2.1)
   supportsGrounding: boolean
   // Reference images the model accepts in one request
@@ -51,6 +54,10 @@ const OPENAI_RATIOS = ['1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '21:9'
 
 export const OMNI_RESOLUTIONS = ['360p', '720p', '1080p', '4k'] as const
 
+// From least to most thinking; 'high' is what this app has always asked for
+export const THINKING_CHOICES: readonly ThinkingChoice[] = ['minimal', 'medium', 'high']
+export const THINKING_LABELS: Record<ThinkingChoice, string> = { minimal: 'Minimal', medium: 'Medium', high: 'High' }
+
 export const MODELS: ModelInfo[] = [
   {
     // Sizes are 1K to 4K here. The model also answers at 8K (67 MP): not
@@ -58,11 +65,12 @@ export const MODELS: ModelInfo[] = [
     // all — is built for pictures that large.
     id: 'gemini-nano-banana-3',
     label: 'Nano Banana 3',
-    description: 'Newest image model · up to 4K · 14 references · high thinking · search grounding',
+    description: 'Newest image model · up to 4K · 14 references · thinking level of your choice · search grounding',
     provider: 'gemini',
     output: 'image',
     supportsImageSize: true,
     supportsThinking: true,
+    thinkingLevels: THINKING_CHOICES,
     supportsGrounding: true,
     maxReferences: 14,
     supportsSystemInstruction: true,

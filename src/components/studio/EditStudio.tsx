@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { RunState, Settings } from '../../types'
 import { studioReferenceSlots } from '../../hooks/useEditStudio'
 import type { EditRequest, EditSession, EditTurn, EditVersion } from '../../hooks/useEditStudio'
-import { MODELS, PROVIDER_LABELS, PROVIDER_ORDER, getModel } from '../../lib/models'
+import { MODELS, PROVIDER_LABELS, PROVIDER_ORDER, THINKING_LABELS, getModel } from '../../lib/models'
 import { downloadImage, saveFormat, sourceLabel } from '../../lib/imageUtils'
 import { friendlyReason } from '../../lib/friendly'
 import { MAX_MARKS, markColor, summarizeEdit, type EditMark } from '../../lib/annotate'
@@ -19,6 +19,9 @@ import { MarkList } from './MarkList'
 interface Props {
   session: EditSession
   settings: Settings
+  // Changes one of the main settings from in here (the thinking level, which
+  // edits share with the generator)
+  onUpdateSettings: (patch: Partial<Settings>) => void
   referenceCount: number
   // null while the edit is still being prepared (nothing sent yet)
   runState: RunState | null
@@ -55,6 +58,7 @@ const SUGGESTIONS = [
 export function EditStudio({
   session,
   settings,
+  onUpdateSettings,
   referenceCount,
   runState,
   isRunning,
@@ -74,6 +78,7 @@ export function EditStudio({
   const [modelId, setModelId] = useState(() =>
     getModel(settings.modelId).output === 'image' ? settings.modelId : IMAGE_MODELS[0].id,
   )
+  const studioModel = getModel(modelId)
   // Held-down views of the stage: the version it came from, the model's own
   // whole picture, or the area that was replaced
   const [peek, setPeek] = useState<null | 'before' | 'whole' | 'area'>(null)
@@ -279,6 +284,27 @@ export function EditStudio({
                 </optgroup>
               ))}
             </select>
+            {studioModel.thinkingLevels && (
+              <>
+                <label className="text-[11px] text-zinc-500" htmlFor="studio-thinking">
+                  Thinking
+                </label>
+                <select
+                  id="studio-thinking"
+                  value={settings.thinkingLevel}
+                  onChange={(e) => onUpdateSettings({ thinkingLevel: e.target.value as Settings['thinkingLevel'] })}
+                  disabled={isRunning}
+                  title="How hard the model thinks before it draws. High follows the instruction most closely; Medium is Google’s own default; Minimal is the fastest. Thinking is billed, and at High a 4K picture can take minutes. The same setting as on the main page."
+                  className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 outline-none focus:border-blue-500 disabled:opacity-50"
+                >
+                  {studioModel.thinkingLevels.map((level) => (
+                    <option key={level} value={level}>
+                      {THINKING_LABELS[level]}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
             <button
               type="button"
               onClick={onClose}
