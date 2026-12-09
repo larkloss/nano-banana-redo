@@ -646,46 +646,6 @@ export function EditStudio({
               </div>
             )}
             <div className="flex flex-wrap items-center gap-2">
-              {!touching && (
-                // The two ways of saying where: arrows, or a painted area.
-                // Here, not on the picture: over the stage it would cover a
-                // corner of the picture that can be clicked without it. (No
-                // taller than the buttons beside it, so the row — and with it
-                // the fitted picture — keeps its size.)
-                <div
-                  role="group"
-                  aria-label="Tool"
-                  className="flex select-none items-center gap-0.5 rounded-xl border border-zinc-700 p-0.5 text-[11px] font-medium text-zinc-300"
-                  // (a press here leaves the cursor in the text field it was in)
-                  onMouseDown={(e) => e.preventDefault()}
-                >
-                  <button
-                    type="button"
-                    aria-pressed={!painting}
-                    onClick={() => setTool('arrows')}
-                    title="Point at spots with numbered arrows, each with its own instruction"
-                    className={`rounded-lg px-2.5 py-[3px] ${!painting ? 'bg-blue-600 text-white' : 'hover:bg-zinc-800'}`}
-                  >
-                    ↗ Arrows
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={painting}
-                    disabled={!canPaint}
-                    onClick={() => setTool('paint')}
-                    title={
-                      canPaint
-                        ? 'Paint the area that may change — everything outside it stays exactly as it is, pixel for pixel'
-                        : 'Painting an area needs Nano Banana 3 — pick it in the Model menu'
-                    }
-                    className={`rounded-lg px-2.5 py-[3px] disabled:cursor-not-allowed disabled:opacity-40 ${
-                      painting ? 'bg-blue-600 text-white' : 'hover:bg-zinc-800 disabled:hover:bg-transparent'
-                    }`}
-                  >
-                    🖌 Paint area
-                  </button>
-                </div>
-              )}
               {previous && (
                 <button
                   type="button"
@@ -810,7 +770,7 @@ export function EditStudio({
                       instruction (“1: remove this”, “2: change the pose”).
                     </li>
                     <li>
-                      With Nano Banana 3 you can also paint the area that may change (🖌 Paint area, under the picture):
+                      With Nano Banana 3 you can also paint the area that may change (🖌 Paint area, above the instruction box):
                       everything outside it stays exactly as it is.
                     </li>
                     <li>If the model refuses, it quietly tries again until a picture comes out.</li>
@@ -846,7 +806,9 @@ export function EditStudio({
                         ? () => {
                             // Added to what is painted now (Undo takes the
                             // strokes off again, one by one)
-                            setStrokes((now) => [...now, ...(turn.paint ?? [])])
+                            // (not twice: strokes of this turn already on the
+                            // picture stay as they are)
+                            setStrokes((now) => [...now, ...(turn.paint ?? []).filter((s) => !now.includes(s))])
                             setErasing(false)
                             setTouching(null)
                             setTool('paint')
@@ -860,12 +822,52 @@ export function EditStudio({
             </div>
 
             <div className="border-t border-zinc-800 p-3">
-              <div className="mb-2 flex items-center gap-2 text-[11px] text-zinc-500">
+              <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
                 <span>
                   Editing <b className="text-zinc-300">{versionLabel(selected)}</b>
                 </span>
                 {busyElsewhere && (
                   <span className="text-amber-400">· another picture is being edited — wait for it</span>
+                )}
+                {!touching && (
+                  // The two ways of saying where: arrows, or a painted area.
+                  // Here, by the instruction it changes — not on the picture
+                  // (it would cover a corner that can be clicked without it)
+                  // and not in the row under it (one more thing there wraps
+                  // the row, and the fitted picture gets smaller).
+                  <div
+                    role="group"
+                    aria-label="Tool"
+                    className="ml-auto flex select-none items-center gap-0.5 rounded-xl border border-zinc-700 p-0.5 text-[11px] font-medium text-zinc-300"
+                    // (a press here leaves the cursor in the text field it was in)
+                    onMouseDown={(e) => e.preventDefault()}
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={!painting}
+                      onClick={() => setTool('arrows')}
+                      title="Point at spots with numbered arrows, each with its own instruction"
+                      className={`rounded-lg px-2.5 py-[3px] ${!painting ? 'bg-blue-600 text-white' : 'hover:bg-zinc-800'}`}
+                    >
+                      ↗ Arrows
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={painting}
+                      disabled={!canPaint}
+                      onClick={() => setTool('paint')}
+                      title={
+                        canPaint
+                          ? 'Paint the area that may change — everything outside it stays exactly as it is, pixel for pixel'
+                          : 'Painting an area needs Nano Banana 3 — pick it in the Model menu'
+                      }
+                      className={`rounded-lg px-2.5 py-[3px] disabled:cursor-not-allowed disabled:opacity-40 ${
+                        painting ? 'bg-blue-600 text-white' : 'hover:bg-zinc-800 disabled:hover:bg-transparent'
+                      }`}
+                    >
+                      🖌 Paint area
+                    </button>
+                  </div>
                 )}
               </div>
               <div className="rounded-2xl border border-zinc-700 bg-zinc-900 focus-within:border-blue-500">

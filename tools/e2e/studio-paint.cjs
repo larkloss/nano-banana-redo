@@ -86,6 +86,12 @@ async function makeHelper(browser) {
         }
         const full = new OffscreenCanvas(W, H)
         full.getContext('2d').putImageData(img, 0, 0)
+        if (mode === 'on-white') {
+          // The same answer with every clear part filled white (a model that hands back an opaque picture)
+          const flat = new OffscreenCanvas(W, H), x = flat.getContext('2d')
+          x.fillStyle = '#fff'; x.fillRect(0, 0, W, H); x.drawImage(full, 0, 0)
+          return { data: await encode(flat), mimeType: 'image/png' }
+        }
         if (mode === 'jpeg') return { data: await encode(full, 'image/jpeg', 0.9), mimeType: 'image/jpeg' }
         if (mode === 'model-shape' || mode === 'fixed') {
           // A model that only draws in its own shapes: the one nearest to
@@ -1096,6 +1102,40 @@ const sizeOfPart = (helper, part) => helper.evaluate(async ({ data, mime }) => {
     await p.close()
   }
 
+  {
+    // … and when the answer comes back opaque, its clear parts filled white: still no change to the picture
+    const first = await helper.evaluate(() => window.tools.clear(900, 600))
+    const { p, calls, errors } = await open(browser, helper, first)
+    await tool(p, 'Paint area').click()
+    await paint(p, [0.2, 0.3], [0.8, 0.4])
+    calls.script.push({ mode: 'on-white' })
+    const text = await apply(p, 'answered on white')
+    check('a picture with transparency, answered with its clear parts filled white: no note about changes outside', /Done on the first try/.test(text) && !/outside the painted area too/.test(text) && /Only the painted area was taken/.test(text))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+
+  // ---- 11b. Paint that reaches all four edges of a picture of no model shape: still planned and sent
+  for (const [W, H] of [[2732, 2048], [2049, 2047]]) {
+    const first = await helper.evaluate(([w, h]) => window.tools.small(w, h), [W, H])
+    const { p, calls, errors } = await open(browser, helper, first)
+    await tool(p, 'Paint area').click()
+    await brushButton(p, 'S').click()
+    await paint(p, [0.01, 0.01], [0.99, 0.01])
+    await paint(p, [0.99, 0.01], [0.99, 0.99])
+    await paint(p, [0.99, 0.99], [0.01, 0.99])
+    await paint(p, [0.01, 0.99], [0.01, 0.01])
+    const plan = await planOf(p), ahead = await saidAhead(p)
+    // (Apply only comes on with an instruction: a refused area keeps it off even then)
+    const enabled = !!plan && !plan.problem
+    const text = enabled ? await apply(p, 'a frame along every edge') : ''
+    const size = calls.paint[0] ? await sizeOfPart(helper, calls.paint[0].body.contents[0].parts[0]) : [0, 0]
+    const share = plan && !plan.problem ? Math.min(plan.sendWidth / plan.width, plan.sendHeight / plan.height) : 0
+    check(`${W}×${H} painted along all four edges: planned (not refused), sent within the limits, and said ahead when smaller`, enabled && plan && !plan.problem && withinLimits(...size) && size.join() === `${plan.sendWidth},${plan.sendHeight}` && (share >= 1 ? ahead === '' : /come back softer/.test(ahead)) && /Done on the first try/.test(text), `${plan?.width}×${plan?.height} sent ${size.join('×')} (${Math.round(share * 100)}%), ${patches(...size)} patches`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await p.close()
+  }
+
   // ---- 12. The tool switch covers no part of the picture, at fit or zoomed all the way in, at three window sizes
   for (const [width, height] of [[1440, 950], [1280, 720], [820, 1100]]) {
     const kase = 'C-remove-spoon__mild'
@@ -1110,6 +1150,16 @@ const sizeOfPart = (helper, part) => helper.evaluate(async ({ data, mime }) => {
     const corner = await view(p)
     await p.mouse.click(corner.x + 60, corner.y + 8); await frame(p)
     check(`${width}×${height}: the tool switch covers none of the picture at fit or at maximum zoom scrolled to the top-left, and a click by the corner places an arrow`, !fit.overStage && fit.blocked === 0 && !zoomed.overStage && zoomed.blocked === 0 && (await arrowsShown(p)) === 1, `fit ${JSON.stringify(fit)}, zoomed ${JSON.stringify(zoomed)}`)
+    // The switch sits by the instruction box, not in the stage's column: one
+    // more thing in the row under the picture wraps that row once a result is
+    // shown, and the fitted picture gets smaller
+    const beside = await p.evaluate(({ DLG, STAGE }) => {
+      const group = document.querySelector(`${DLG} [role=group][aria-label=Tool]`), box = document.querySelector(`${DLG} textarea`), stage = document.querySelector(STAGE)
+      let n = group
+      while (n && !n.contains(box)) n = n.parentElement
+      return !!n && !n.contains(stage)
+    }, { DLG, STAGE })
+    check(`${width}×${height}: the tool switch is with the instruction box, outside the picture’s column`, beside)
     check(`${width}×${height}: no page errors`, errors.length === 0, errors.join(' | '))
     await p.close()
   }

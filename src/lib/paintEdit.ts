@@ -449,26 +449,35 @@ async function compareOutside(job: PaintJob, result: ImageBitmap): Promise<{ sha
   const paint = ctx.getImageData(0, 0, w, h).data
   discard(canvas)
 
+  // As shown, not as stored: what a see-through pixel's colour is stored as
+  // says nothing where none of it shows. And as shown on black and on white
+  // alike — an answer may come back with the clear parts filled in, and that
+  // is no change to the picture. The background on which the two differ
+  // least is the one that counts.
   let count = 0
-  let large = 0
-  let sum = 0
+  const large = [0, 0]
+  const sum = [0, 0]
   for (let p = 0; p < w * h; p++) {
     const j = p * 4
     if (paint[j + 3] > 0) continue
-    // As shown — colour times how solid it is: what a see-through pixel's
-    // colour is stored as says nothing where none of it shows
     const am = mine[j + 3] / 255
     const at = theirs[j + 3] / 255
-    const d = Math.max(
-      Math.abs(mine[j] * am - theirs[j] * at),
-      Math.abs(mine[j + 1] * am - theirs[j + 1] * at),
-      Math.abs(mine[j + 2] * am - theirs[j + 2] * at),
-    )
     count++
-    sum += d
-    if (d > OUTSIDE_LEVELS) large++
+    for (let ground = 0; ground < 2; ground++) {
+      const under = ground * 255
+      let d = 0
+      for (let c = 0; c < 3; c++) {
+        const a = mine[j + c] * am + under * (1 - am)
+        const b = theirs[j + c] * at + under * (1 - at)
+        d = Math.max(d, Math.abs(a - b))
+      }
+      sum[ground] += d
+      if (d > OUTSIDE_LEVELS) large[ground]++
+    }
   }
-  return count > 0 ? { share: large / count, mean: sum / count } : { share: 0, mean: 0 }
+  if (count === 0) return { share: 0, mean: 0 }
+  const ground = sum[0] <= sum[1] ? 0 : 1
+  return { share: large[ground] / count, mean: sum[ground] / count }
 }
 
 // A picture shrunk to w×h by the browser's best resampling

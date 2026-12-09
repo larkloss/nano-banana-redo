@@ -82,11 +82,11 @@ export function drawStrokes(
 
 // The small copy the painted area is measured on: about this long, but never
 // so small that its shorter side drops under MEASURE_SHORT (the finest brush
-// on a long thin picture must still cover a pixel of it), and never longer
-// than MEASURE_LONGEST
+// on a long thin picture must still cover a pixel of it); only past
+// MEASURE_LONGEST does the long side win
 const MEASURE_LONG = 1024
 const MEASURE_SHORT = 256
-const MEASURE_LONGEST = 2048
+const MEASURE_LONGEST = 8192
 
 // A canvas to measure on: off the page where the browser has that kind (in a
 // worker it is the only kind), otherwise an ordinary one
@@ -133,11 +133,49 @@ export function paintedBounds(strokes: PaintStroke[], width: number, height: num
   if (!solid) return null
   // One small-copy pixel of slack either way, so the box holds every painted
   // pixel of the full-size picture too
-  const left = Math.max(0, Math.floor(((x0 - 1) * width) / w) - 2)
-  const top = Math.max(0, Math.floor(((y0 - 1) * height) / h) - 2)
-  const right = Math.min(width, Math.ceil(((x1 + 2) * width) / w) + 2)
-  const bottom = Math.min(height, Math.ceil(((y1 + 2) * height) / h) + 2)
+  let left = Math.max(0, Math.floor(((x0 - 1) * width) / w) - 2)
+  let top = Math.max(0, Math.floor(((y0 - 1) * height) / h) - 2)
+  let right = Math.min(width, Math.ceil(((x1 + 2) * width) / w) + 2)
+  let bottom = Math.min(height, Math.ceil(((y1 + 2) * height) / h) + 2)
+  // That slack can make an area look too large for a cut it fits. The brush
+  // itself says how far paint can reach at most (where it went, plus its
+  // radius, plus a pixel for the soft edge): the box is never wider than that.
+  const reach = brushReach(strokes, width, height)
+  if (reach.x < right && reach.x + reach.width > left && reach.y < bottom && reach.y + reach.height > top) {
+    left = Math.max(left, reach.x)
+    top = Math.max(top, reach.y)
+    right = Math.min(right, reach.x + reach.width)
+    bottom = Math.min(bottom, reach.y + reach.height)
+  }
   return { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+// The box no paint can lie outside of: every brush stroke's path, widened by
+// its radius and one pixel (erasing only ever takes away)
+function brushReach(strokes: PaintStroke[], width: number, height: number): PixelRect {
+  const unit = Math.min(width, height)
+  let x0 = Infinity
+  let y0 = Infinity
+  let x1 = -Infinity
+  let y1 = -Infinity
+  for (const stroke of strokes) {
+    if (stroke.erase) continue
+    const r = stroke.r * unit + 1
+    for (const p of stroke.points) {
+      x0 = Math.min(x0, p.x * width - r)
+      x1 = Math.max(x1, p.x * width + r)
+      y0 = Math.min(y0, p.y * height - r)
+      y1 = Math.max(y1, p.y * height + r)
+    }
+  }
+  const left = Math.max(0, Math.floor(x0))
+  const top = Math.max(0, Math.floor(y0))
+  return {
+    x: left,
+    y: top,
+    width: Math.min(width, Math.ceil(x1)) - left,
+    height: Math.min(height, Math.ceil(y1)) - top,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +200,8 @@ export const PAINT_MIN_SIDE = 512
 const PATCH = 32
 const PATCH_BUDGET = 4096
 const MAX_SHAPE = 8
+// How far a part's shape may be off the shape it is sent in (1%: not to be seen)
+const SHAPE_SLACK = 1.01
 
 // The 2K sizes Nano Banana 3 draws, one for each shape it answers in
 const MODEL_SIZES: [number, number][] = [
@@ -195,6 +235,8 @@ const shapeOf = (w: number, h: number) => Math.max(w / h, h / w)
 const patchesOf = (w: number, h: number) => Math.ceil(w / PATCH) * Math.ceil(h / PATCH)
 const withinLimits = (w: number, h: number) =>
   Math.min(w, h) >= PAINT_MIN_SIDE && shapeOf(w, h) <= MAX_SHAPE && patchesOf(w, h) <= PATCH_BUDGET
+
+const shareOf = (cut: Cut) => Math.min(cut.sendWidth / cut.width, cut.sendHeight / cut.height)
 
 // How much smaller than its own size a part is sent (1: not at all)
 export const sentShare = (plan: PaintPlan) => Math.min(plan.sendWidth / plan.width, plan.sendHeight / plan.height)
@@ -278,7 +320,9 @@ function modelCuts(width: number, height: number, painted: PixelRect) {
   for (const [w, h] of MODEL_SIZES) {
     const most = Math.min(width / w, height / h)
     const least = Math.max(painted.width / w, painted.height / h)
-    if (least > most) continue
+    // (a picture a hair off the shape still counts: the part is then the
+    // picture's own, and the two directions are scaled a fraction apart)
+    if (least > most * SHAPE_SLACK) continue
     if (most >= 1 && least <= 1) {
       exact.push({ width: w, height: h, sendWidth: w, sendHeight: h })
     } else if (most < 1) {
@@ -328,32 +372,32 @@ function freeCut(width: number, height: number, painted: PixelRect): Cut | null 
   return withinLimits(w, h) ? { width: w, height: h, sendWidth: w, sendHeight: h } : best
 }
 
-// A part of any shape that has to be sent smaller: of every size made of
-// whole patches within the budget, the one the part shrinks least for (of
-// equals, the one with the most patches). The part is that size enlarged, so
-// nothing is stretched by more than a pixel.
+// A part of any shape that has to be sent smaller: the box around the paint
+// itself (widened where it is longer than the model takes), at the largest
+// size the patch budget allows — tried a whole patch at a time across and
+// down, since that is where the budget steps. Null only for paint so long
+// and thin that the picture has not the room to widen it.
 function freeSmallerCut(width: number, height: number, painted: PixelRect): Cut | null {
-  const least = PAINT_MIN_SIDE / PATCH
+  let w = painted.width
+  let h = painted.height
+  const longest = MAX_SHAPE - 0.05
+  if (w > h * longest) h = Math.ceil(w / longest)
+  if (h > w * longest) w = Math.ceil(h / longest)
+  if (w > width || h > height) return null
   let best: Cut | null = null
-  let bestBy = Infinity
-  let bestPatches = 0
-  for (let a = least; a * least <= PATCH_BUDGET; a++) {
-    for (let b = least; a * b <= PATCH_BUDGET; b++) {
-      if (shapeOf(a, b) > MAX_SHAPE) continue
-      const w = a * PATCH
-      const h = b * PATCH
-      const by = Math.max(painted.width / w, painted.height / h, 1)
-      if (by * w > width + 1e-6 || by * h > height + 1e-6) continue
-      if (by > bestBy || (by === bestBy && a * b <= bestPatches)) continue
-      bestBy = by
-      bestPatches = a * b
-      best = {
-        width: Math.min(width, Math.max(painted.width, Math.ceil(by * w))),
-        height: Math.min(height, Math.max(painted.height, Math.ceil(by * h))),
-        sendWidth: w,
-        sendHeight: h,
-      }
+  const consider = (sw: number, sh: number) => {
+    if (sw > w || sh > h || !withinLimits(sw, sh)) return
+    if (!best || sw * sh > best.sendWidth * best.sendHeight) {
+      best = { width: w, height: h, sendWidth: sw, sendHeight: sh }
     }
+  }
+  for (let a = Math.ceil(w / PATCH); a * PATCH >= PAINT_MIN_SIDE; a--) {
+    const sw = Math.min(w, a * PATCH)
+    consider(sw, Math.floor((h * sw) / w))
+  }
+  for (let b = Math.ceil(h / PATCH); b * PATCH >= PAINT_MIN_SIDE; b--) {
+    const sh = Math.min(h, b * PATCH)
+    consider(Math.floor((w * sh) / h), sh)
   }
   return best
 }
@@ -402,11 +446,15 @@ export function planPaintEdit(
     // a cut of any shape. Only a painted area that fits no cut at full size
     // goes smaller: in a model's shape if one can hold it, else in any.
     const free = (cut: Cut | null) => cut && put(cut)
-    chosen =
-      roomiest(exact) ??
-      free(freeCut(width, height, painted)) ??
-      sharpest(smaller) ??
-      free(freeSmallerCut(width, height, painted))
+    chosen = roomiest(exact) ?? free(freeCut(width, height, painted))
+    if (!chosen) {
+      // Smaller, then: in a model's shape — unless a part of the paint's own
+      // shape would go clearly less small (a model's shape can take in a lot
+      // of picture the paint does not need)
+      const model = sharpest(smaller)
+      const any = free(freeSmallerCut(width, height, painted))
+      chosen = model && any ? (shareOf(any) > shareOf(model) + 0.05 ? any : model) : (model ?? any)
+    }
     if (!chosen) {
       return { problem: 'The painted area is too long and thin for this picture — paint a shorter stretch at a time.' }
     }

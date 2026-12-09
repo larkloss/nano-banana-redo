@@ -189,6 +189,13 @@ export function MarkedImage({
     // Esc takes the stroke back while it is being drawn — and is used up by
     // that: it must not go on to close the studio around the painting
     const escape = (key: KeyboardEvent) => {
+      // (Enter waits for the stroke to be finished: sending now would leave
+      // it out of the edit)
+      if (key.key === 'Enter') {
+        key.preventDefault()
+        key.stopPropagation()
+        return
+      }
       if (key.key !== 'Escape') return
       key.preventDefault()
       key.stopPropagation()

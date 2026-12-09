@@ -160,12 +160,31 @@ export function buildPaintPrompt(instruction: string): string {
   ].join('\n')
 }
 
+// The 1K sizes Nano Banana 3 draws, one for each shape it answers in
+const MODEL_1K_SIZES: [number, number][] = [
+  [1024, 1024],
+  [512, 2048],
+  [2048, 512],
+  [352, 2816],
+  [2816, 352],
+  [832, 1248],
+  [1248, 832],
+  [864, 1152],
+  [1152, 864],
+  [895, 1120],
+  [1120, 895],
+  [756, 1344],
+  [1344, 756],
+  [1493, 640],
+]
+
 // The answer size to ask for: the smallest the model has that is not smaller
-// than what is sent, so the answer goes back in without being enlarged. Its
-// "1K" pictures have about 1024 × 1024 pixels; a base image is never larger
-// than its "2K" ones.
+// than what is sent, so the answer goes back in without being enlarged. "1K"
+// only when what is sent fits inside one of its 1K pictures (a little over,
+// and a 1K answer would come back smaller than the part); a base image is
+// never larger than its "2K" ones.
 export function paintImageSize(plan: PaintPlan): ImageSize {
-  return plan.sendWidth * plan.sendHeight > 1024 * 1024 ? '2K' : '1K'
+  return MODEL_1K_SIZES.some(([w, h]) => plan.sendWidth <= w && plan.sendHeight <= h) ? '1K' : '2K'
 }
 
 // `png`: ask for a lossless answer (otherwise the painted part arrives as a
