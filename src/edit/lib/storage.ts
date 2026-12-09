@@ -4,7 +4,7 @@ import { consumeCapMigration } from '../../lib/storage'
 const EDIT_SETTINGS_KEY = 'nbr.edit.settings.v1'
 const EDIT_CAP_MIGRATION_KEY = 'nbr.edit.capDefault50'
 
-export const EDIT_MODELS = ['gemini-3.1-flash-image', 'gemini-3-pro-image-preview'] as const
+export const EDIT_MODELS = ['gemini-nano-banana-3', 'gemini-nano-banana-2.1', 'gemini-3-pro-image-preview'] as const
 
 export const DEFAULT_EDIT_SETTINGS: EditSettings = {
   modelId: EDIT_MODELS[0],

@@ -79,7 +79,7 @@ Object.assign(window, {
   async gallery(names: string[]) {
     const blobs = []
     for (const name of names) blobs.push(new Blob([await (await fetch('/' + name)).arrayBuffer()], { type: 'image/png' }))
-    const base = { objectUrl: '', width: 0, height: 0, attempt: 1, modelId: 'gemini-3.1-flash-image', createdAt: Date.UTC(2026, 0, 2, 3, 4, 5) }
+    const base = { objectUrl: '', width: 0, height: 0, attempt: 1, modelId: 'gemini-nano-banana-2.1', createdAt: Date.UTC(2026, 0, 2, 3, 4, 5) }
     const png = { ...base, kind: 'image', mimeType: 'image/png', format: 'png' }
     gallery = blobs.map((blob, i) => {
       const id = 'p' + i

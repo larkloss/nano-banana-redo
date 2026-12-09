@@ -28,8 +28,7 @@ export interface ModelInfo {
   filenameSlug: string
 }
 
-const BASE_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9']
-const EXTENDED_RATIOS = [...BASE_RATIOS, '1:4', '4:1', '1:8', '8:1']
+const EXTENDED_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1']
 // xAI's documented set (plus the shared "Auto" chip, which maps to aspect_ratio: auto)
 const XAI_RATIOS = [
   '1:1',
@@ -96,22 +95,6 @@ export const MODELS: ModelInfo[] = [
     filenameSlug: 'nano-banana-2-1',
   },
   {
-    id: 'gemini-3.1-flash-image',
-    label: 'Nano Banana 2',
-    description: 'Gemini 3.1 Flash Image · fast, up to 4K · high thinking',
-    provider: 'gemini',
-    output: 'image',
-    supportsImageSize: true,
-    supportsThinking: true,
-    supportsGrounding: false,
-    maxReferences: 6,
-    supportsSystemInstruction: true,
-    supportsResolution: false,
-    supportsReferences: true,
-    aspectRatios: EXTENDED_RATIOS,
-    filenameSlug: 'nano-banana-2',
-  },
-  {
     id: 'gemini-3-pro-image-preview',
     label: 'Nano Banana Pro',
     description: 'Gemini 3 Pro Image · highest quality, up to 4K',
@@ -126,22 +109,6 @@ export const MODELS: ModelInfo[] = [
     supportsReferences: true,
     aspectRatios: EXTENDED_RATIOS,
     filenameSlug: 'pro',
-  },
-  {
-    id: 'gemini-2.5-flash-image',
-    label: 'Nano Banana',
-    description: 'Gemini 2.5 Flash Image · 1K only',
-    provider: 'gemini',
-    output: 'image',
-    supportsImageSize: false,
-    supportsThinking: false,
-    supportsGrounding: false,
-    maxReferences: 6,
-    supportsSystemInstruction: true,
-    supportsResolution: false,
-    supportsReferences: true,
-    aspectRatios: BASE_RATIOS,
-    filenameSlug: 'nano-banana',
   },
   {
     id: 'gemini-omni-1.1-flash',

@@ -41,8 +41,7 @@ npm run dev
 ## Features
 
 - **Models**: Nano Banana 3 (`gemini-nano-banana-3`, the default), Nano Banana 2.1
-  (`gemini-nano-banana-2.1`), Nano Banana 2 (`gemini-3.1-flash-image`), Nano Banana Pro
-  (`gemini-3-pro-image-preview`), Nano Banana (`gemini-2.5-flash-image`)
+  (`gemini-nano-banana-2.1`), Nano Banana Pro (`gemini-3-pro-image-preview`)
 - **System instructions**: optional AI Studio-style instruction box below the model
   selector, sent as `systemInstruction` with every attempt (auto-falls back to prepending
   it to the prompt if a model rejects the field)
