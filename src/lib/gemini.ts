@@ -51,12 +51,13 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
   if (settings.aspectRatio !== 'auto') imageConfig.aspectRatio = settings.aspectRatio
   if (model.supportsImageSize) imageConfig.imageSize = settings.imageSize
 
-  // Only Nano Banana 2 (gemini-3.1-flash-image) accepts a thinking level for
-  // image generation; hard-wired to HIGH for best prompt adherence. Sending it
-  // to models that don't support it (Pro, 2.5) would error, so it's gated.
+  // Nano Banana 3, 2.1 and 2 accept a thinking level for image generation
+  // (3 and 2.1 would think at "medium" left alone); hard-wired to HIGH for
+  // best prompt adherence. Sending it to models that don't support it (Pro,
+  // 2.5) would error, so it's gated.
   const thinkingConfig = model.supportsThinking ? { thinkingLevel: ThinkingLevel.HIGH } : null
 
-  // Grounding (Nano Banana 2.1): Web Search feeds the model text results about
+  // Grounding (Nano Banana 3 and 2.1): Web Search feeds the model text results about
   // the prompt; Image Search additionally returns image bytes it can draw from.
   // Both ride on the googleSearch tool — image search is a searchTypes flag on
   // it. Only sent for models that support it, since others reject tools.

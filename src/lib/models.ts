@@ -10,7 +10,7 @@ export interface ModelInfo {
   output: 'image' | 'video'
   supportsImageSize: boolean
   supportsThinking: boolean
-  // Google Search / Image Search grounding tools (Nano Banana 2.1)
+  // Google Search / Image Search grounding tools (Nano Banana 3 and 2.1)
   supportsGrounding: boolean
   // Reference images the model accepts in one request
   maxReferences: number
@@ -53,9 +53,28 @@ export const OMNI_RESOLUTIONS = ['360p', '720p', '1080p', '4k'] as const
 
 export const MODELS: ModelInfo[] = [
   {
+    // Sizes are 1K to 4K here. The model also answers at 8K (67 MP): not
+    // offered, since nothing downstream — the edit studio's compositor above
+    // all — is built for pictures that large.
+    id: 'gemini-nano-banana-3',
+    label: 'Nano Banana 3',
+    description: 'Newest image model · up to 4K · 14 references · high thinking · search grounding',
+    provider: 'gemini',
+    output: 'image',
+    supportsImageSize: true,
+    supportsThinking: true,
+    supportsGrounding: true,
+    maxReferences: 14,
+    supportsSystemInstruction: true,
+    supportsResolution: false,
+    supportsReferences: true,
+    aspectRatios: EXTENDED_RATIOS,
+    filenameSlug: 'nano-banana-3',
+  },
+  {
     id: 'gemini-nano-banana-2.1',
     label: 'Nano Banana 2.1',
-    description: 'Newest Flash-tier image model · up to 4K · 14 references · high thinking · search grounding',
+    description: 'Previous generation · up to 4K · 14 references · high thinking · search grounding',
     provider: 'gemini',
     output: 'image',
     supportsImageSize: true,
