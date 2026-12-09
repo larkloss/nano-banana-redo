@@ -35,7 +35,7 @@ export interface LocalEditor {
 
 // The compositor itself is gone (its worker crashed): nothing more can be
 // composited in this run
-class EditorDead extends Error {}
+export class EditorDead extends Error {}
 
 export async function createLocalEditor(source: Blob, marks: EditMark[]): Promise<LocalEditor> {
   try {
@@ -203,7 +203,7 @@ async function sizeOf(picture: Blob): Promise<[number, number]> {
   }
 }
 
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(new DOMException('Stopped', 'AbortError'))
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(new DOMException('Stopped', 'AbortError'))

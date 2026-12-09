@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RunState, Settings } from '../../types'
 import { studioReferenceSlots } from '../../hooks/useEditStudio'
 import type { EditRequest, EditSession, EditTurn, EditVersion } from '../../hooks/useEditStudio'
@@ -11,6 +11,7 @@ import type { Touch } from '../../lib/localEdit'
 import { DEFAULT_LOCATOR_MODEL } from '../../lib/locate'
 import { loadApiKeys, loadStudioPrefs, saveStudioPrefs } from '../../lib/storage'
 import { isMockMode } from '../../lib/mockGemini'
+import { BRUSH_SIZES, hasPaint, paintProblem, type PaintStroke } from '../../lib/paint'
 import { MarkedImage, type FoundBox } from './MarkedImage'
 import { PreviewImage } from '../common/PreviewImage'
 import { LocatorModelPicker } from './LocatorModelPicker'
@@ -47,6 +48,7 @@ const TOUCH_SIZES = [
   { label: 'M', r: 0.07 },
   { label: 'L', r: 0.12 },
 ]
+const NO_MARKS: EditMark[] = []
 const SUGGESTIONS = [
   'Change the background to a sunny park',
   'Make the lighting warmer and softer',
@@ -88,6 +90,21 @@ export function EditStudio({
   // are relative, so they survive switching between versions of the picture.
   const [marks, setMarks] = useState<EditMark[]>([])
   const [activeMark, setActiveMark] = useState<string | null>(null)
+  // The other way of saying where: painting the area that may change. Only
+  // Nano Banana 3 can keep an edit to a painted area, so with another model
+  // the stage is back on arrows (what was painted is kept for when the model
+  // is switched back). Strokes are in picture fractions, like the arrows.
+  const [tool, setTool] = useState<'arrows' | 'paint'>('arrows')
+  const [strokes, setStrokes] = useState<PaintStroke[]>([])
+  const [brushSize, setBrushSize] = useState(BRUSH_SIZES[1].r)
+  const [erasing, setErasing] = useState(false)
+  const canPaint = Boolean(studioModel.supportsMaskEdit)
+  const painting = tool === 'paint' && canPaint
+  // An area was painted and the model then switched to one that can't keep to
+  // it: nothing is sent until the user says which they want — the model back,
+  // or arrows — rather than the instruction going out as an edit of the
+  // whole picture
+  const paintStranded = tool === 'paint' && !canPaint && strokes.length > 0
   // "Find the object": ask a Gemini model where the things the arrows point
   // at are, so that all of each is taken (a standing choice, off to begin with)
   const [prefs, setPrefs] = useState(loadStudioPrefs)
@@ -134,10 +151,13 @@ export function EditStudio({
   })
   // "@2" in an instruction points at reference photo 2 — which only travels
   // with the edit when "+ reference photos" is ticked
-  const mentioned = mentionedNumbers([prompt, ...marks.map((m) => m.text)].join('\n'))
-  const sendingReferences = withReferences && referenceCount > 0
+  // (while painting, the arrows are put aside: neither shown nor sent)
+  const arrows = painting ? NO_MARKS : marks
+  const mentioned = mentionedNumbers([prompt, ...arrows.map((m) => m.text)].join('\n'))
+  // (reference photos don't travel with painted edits)
+  const sendingReferences = withReferences && referenceCount > 0 && !painting
   // (not all of them fit beside the picture and the arrow guide on every model)
-  const referencesSent = Math.min(referenceCount, studioReferenceSlots(modelId, marks.length > 0))
+  const referencesSent = Math.min(referenceCount, studioReferenceSlots(modelId, arrows.length > 0))
   const unsentMentions = mentioned.filter((n) => !sendingReferences || n > referencesSent)
   // One answer's whole picture is added once, whichever cut of it is on screen
   const wholeAlreadyTaken = session.versions.some((v) => {
@@ -176,8 +196,14 @@ export function EditStudio({
   }
   const busyHere = isRunning && runningTurn?.sessionId === session.id
   const busyElsewhere = isRunning && !busyHere && !isRecutting
-  const marksReady = marks.every((m) => m.text.trim().length > 0)
-  const canSend = !isRunning && marksReady && (prompt.trim().length > 0 || marks.length > 0)
+  const marksReady = arrows.every((m) => m.text.trim().length > 0)
+  // A painted edit needs something painted and its one instruction
+  const pictureShape = selected.image.width / Math.max(1, selected.image.height)
+  const painted = useMemo(() => hasPaint(strokes, pictureShape), [strokes, pictureShape])
+  const paintBlocked = painting ? paintProblem(selected.image.width, selected.image.height) : null
+  const canSend = painting
+    ? !isRunning && painted && !paintBlocked && prompt.trim().length > 0
+    : !isRunning && !paintStranded && marksReady && (prompt.trim().length > 0 || marks.length > 0)
 
   useEffect(() => {
     threadEnd.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })
@@ -203,6 +229,25 @@ export function EditStudio({
 
   const send = () => {
     if (!canSend) return
+    if (painting) {
+      onSubmit({
+        prompt,
+        marks: [],
+        paint: strokes,
+        candidates,
+        withReferences: false,
+        modelId,
+        localOnly: false,
+        findObject: false,
+        locatorModel: prefs.locatorModel || DEFAULT_LOCATOR_MODEL,
+      })
+      // (the paint would only hide the result; the turn can hand it back)
+      setTouching(null)
+      setPrompt('')
+      setStrokes([])
+      setErasing(false)
+      return
+    }
     onSubmit({
       prompt,
       marks,
@@ -243,8 +288,10 @@ export function EditStudio({
         pressedBackdrop.current = e.target === e.currentTarget
       }}
       onClick={(e) => {
-        // (not while spots are picked: a stray click must not throw them away)
-        if (pressedBackdrop.current && e.target === e.currentTarget && !touching?.picked.length) onClose()
+        // Not while spots are picked: a stray click must not throw them away
+        // (nor a painted area)
+        const unsent = Boolean(touching?.picked.length) || (painting && strokes.length > 0)
+        if (pressedBackdrop.current && e.target === e.currentTarget && !unsent) onClose()
       }}
     >
       <div
@@ -323,11 +370,25 @@ export function EditStudio({
               <MarkedImage
                 src={stage.src}
                 alt={versionLabel(stage.peek === 'before' && stagedBefore ? stagedBefore : staged)}
-                marks={touching ? [] : marks}
+                marks={touching ? NO_MARKS : arrows}
                 activeId={activeMark}
                 interactive={plain}
                 overlayUrl={
-                  stage.peek === 'area' ? staged.local?.areaUrl : touching && caughtUp && plain ? selected.local?.areaUrl : null
+                  stage.peek === 'area'
+                    ? (staged.local ?? staged.paint)?.areaUrl
+                    : touching && caughtUp && plain
+                      ? selected.local?.areaUrl
+                      : null
+                }
+                paint={
+                  painting && !touching
+                    ? {
+                        strokes,
+                        size: brushSize,
+                        erase: erasing,
+                        onStroke: (stroke) => setStrokes((prev) => [...prev, stroke]),
+                      }
+                    : null
                 }
                 boxes={caughtUp && (stage.peek === 'area' || (touching && plain)) ? foundBoxes : undefined}
                 touchUp={
@@ -360,7 +421,11 @@ export function EditStudio({
                     ? touching.take
                       ? 'Pink = taken from the model · click where part of the edit was left behind'
                       : 'Pink = taken from the model · click what should go back to your original'
-                    : marks.length === 0
+                    : painting
+                      ? !painted
+                        ? '🖌 Drag over the picture to paint the area that may change'
+                        : 'Only the pink area can change · everything else stays exactly as it is'
+                      : marks.length === 0
                     ? '👆 Click the picture to point at what to change'
                     : marks.length >= MAX_MARKS
                       ? `That's ${MAX_MARKS} arrows — the most one edit takes`
@@ -373,11 +438,49 @@ export function EditStudio({
                   : stage.peek === 'whole'
                     ? 'The model’s whole picture'
                     : stage.peek === 'area'
-                      ? 'Replaced area'
+                      ? staged.paint
+                        ? 'Painted area'
+                        : 'Replaced area'
                       : touching && caughtUp
                         ? `Touching up ${versionLabel(selected)}`
                         : versionLabel(staged)}
               </span>
+              {!touching && (
+                // The two ways of saying where: arrows, or a painted area
+                <div
+                  role="group"
+                  aria-label="Tool"
+                  className="absolute left-3 top-11 flex select-none items-center gap-0.5 rounded-full bg-black/60 p-0.5 text-[11px] font-medium text-white"
+                  // (a press here leaves the cursor in the text field it was in)
+                  onMouseDown={(e) => e.preventDefault()}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={!painting}
+                    onClick={() => setTool('arrows')}
+                    title="Point at spots with numbered arrows, each with its own instruction"
+                    className={`rounded-full px-2.5 py-1 ${!painting ? 'bg-blue-600' : 'hover:bg-white/15'}`}
+                  >
+                    ↗ Arrows
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={painting}
+                    disabled={!canPaint}
+                    onClick={() => setTool('paint')}
+                    title={
+                      canPaint
+                        ? 'Paint the area that may change — everything outside it stays exactly as it is, pixel for pixel'
+                        : 'Painting an area needs Nano Banana 3 — pick it in the Model menu'
+                    }
+                    className={`rounded-full px-2.5 py-1 disabled:cursor-not-allowed disabled:opacity-40 ${
+                      painting ? 'bg-blue-600' : 'hover:bg-white/15 disabled:hover:bg-transparent'
+                    }`}
+                  >
+                    🖌 Paint area
+                  </button>
+                </div>
+              )}
               {busyHere && (
                 // (under the zoom buttons, which have the corner)
                 <span className="absolute right-3 top-14 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-[11px] text-white">
@@ -456,6 +559,68 @@ export function EditStudio({
                 {touchNote && <p className="w-full text-amber-400">{touchNote}</p>}
               </div>
             )}
+            {painting && !touching && (
+              <div
+                data-paint-tools
+                className="flex flex-wrap items-center gap-2 rounded-2xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-[11px] text-zinc-300"
+                // (a press here does not take the keyboard: Space right after
+                // picking a brush moves the picture, it does not press the button again)
+                onMouseDown={(e) => e.preventDefault()}
+              >
+                <span className="text-zinc-500">Brush</span>
+                <div className="flex items-center gap-1 rounded-full bg-zinc-950 p-0.5">
+                  {BRUSH_SIZES.map((size) => (
+                    <button
+                      key={size.label}
+                      type="button"
+                      aria-pressed={brushSize === size.r}
+                      onClick={() => setBrushSize(size.r)}
+                      title={`A brush ${Math.round(size.r * 200)}% of the picture’s shorter side across`}
+                      className={`h-6 min-w-6 rounded-full px-1.5 ${
+                        brushSize === size.r ? 'bg-blue-600 font-semibold text-white' : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      {size.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  aria-pressed={erasing}
+                  onClick={() => setErasing(!erasing)}
+                  title="Take paint away again where the brush goes"
+                  className={`rounded-full border px-2.5 py-1 ${
+                    erasing ? 'border-amber-500 bg-amber-500/15 text-amber-400' : 'border-zinc-700 hover:bg-zinc-800'
+                  }`}
+                >
+                  Eraser
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStrokes(strokes.slice(0, -1))}
+                  disabled={strokes.length === 0}
+                  title="Take back the last stroke"
+                  className="rounded-full border border-zinc-700 px-2.5 py-1 hover:bg-zinc-800 disabled:opacity-40"
+                >
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStrokes([])
+                    setErasing(false)
+                  }}
+                  disabled={strokes.length === 0}
+                  title="Remove everything painted"
+                  className="rounded-full border border-zinc-700 px-2.5 py-1 hover:bg-zinc-800 disabled:opacity-40"
+                >
+                  Clear
+                </button>
+                <span className="ml-auto text-zinc-500">
+                  Zoomed in? Hold Space and drag, or scroll, to move the picture.
+                </span>
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               {previous && (
                 <button
@@ -465,6 +630,16 @@ export function EditStudio({
                   title="Hold to see the picture this version was edited from"
                 >
                   Hold to compare
+                </button>
+              )}
+              {selected.paint && (
+                <button
+                  type="button"
+                  {...hold('area')}
+                  className="select-none rounded-xl border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                  title="Hold to highlight the painted area — the only part taken from the model; everything else is your original, pixel for pixel"
+                >
+                  Hold: what changed
                 </button>
               )}
               {selected.local && (
@@ -564,6 +739,10 @@ export function EditStudio({
                       Say what to change, or click the picture to point arrows at exact spots and give each its own
                       instruction (“1: remove this”, “2: change the pose”).
                     </li>
+                    <li>
+                      With Nano Banana 3 you can also paint the area that may change (🖌 Paint area, on the picture):
+                      everything outside it stays exactly as it is.
+                    </li>
                     <li>If the model refuses, it quietly tries again until a picture comes out.</li>
                     <li>The result becomes the next version; keep refining from there.</li>
                     <li>Click any version below the picture to branch from it instead.</li>
@@ -592,6 +771,16 @@ export function EditStudio({
                     onSelectVersion={onSelectVersion}
                     onRetry={() => onRetry(turn.id)}
                     onStop={onStop}
+                    onPaintAgain={
+                      turn.paint && canPaint
+                        ? () => {
+                            setStrokes(turn.paint ?? [])
+                            setErasing(false)
+                            setTouching(null)
+                            setTool('paint')
+                          }
+                        : undefined
+                    }
                   />
                 ))
               )}
@@ -608,9 +797,9 @@ export function EditStudio({
                 )}
               </div>
               <div className="rounded-2xl border border-zinc-700 bg-zinc-900 focus-within:border-blue-500">
-                {marks.length > 0 && (
+                {arrows.length > 0 && (
                   <MarkList
-                    marks={marks}
+                    marks={arrows}
                     activeId={activeMark}
                     onActivate={setActiveMark}
                     onChange={(id, text) => updateMark(id, { text })}
@@ -627,9 +816,11 @@ export function EditStudio({
                       send()
                     }
                   }}
-                  rows={marks.length > 0 ? 2 : 3}
+                  rows={arrows.length > 0 ? 2 : 3}
                   placeholder={
-                    marks.length === 0
+                    painting
+                      ? 'What should change inside the painted area?'
+                      : marks.length === 0
                       ? 'What should change? Or click the picture to point at a spot. e.g. “Make her hair a little longer”'
                       : localOnly
                         ? 'Anything else about these spots? (optional)'
@@ -657,7 +848,7 @@ export function EditStudio({
                       </button>
                     ))}
                   </div>
-                  {marks.length > 0 && (
+                  {arrows.length > 0 && (
                     <label
                       className="flex items-center gap-1.5 text-[11px] text-zinc-400"
                       title={
@@ -674,7 +865,7 @@ export function EditStudio({
                       only around arrows
                     </label>
                   )}
-                  {marks.length > 0 && localOnly && (
+                  {arrows.length > 0 && localOnly && (
                     <label
                       className={`flex items-center gap-1.5 text-[11px] ${hasGoogleKey ? 'text-zinc-400' : 'text-zinc-600'}`}
                       title={
@@ -695,29 +886,33 @@ export function EditStudio({
                       find the object
                     </label>
                   )}
-                  {marks.length > 0 && localOnly && prefs.findObject && hasGoogleKey && (
+                  {arrows.length > 0 && localOnly && prefs.findObject && hasGoogleKey && (
                     <LocatorModelPicker
                       value={prefs.locatorModel}
                       onChange={(locatorModel) => updatePrefs({ locatorModel })}
                     />
                   )}
                   <label
-                    className={`flex items-center gap-1.5 text-[11px] ${referenceCount > 0 ? 'text-zinc-400' : 'text-zinc-600'}`}
+                    className={`flex items-center gap-1.5 text-[11px] ${
+                      referenceCount > 0 && !painting ? 'text-zinc-400' : 'text-zinc-600'
+                    }`}
                     title={
-                      referenceCount > 0
-                        ? 'Also send your reference photos so the face stays consistent — point at one with @1, @2, … in an instruction'
-                        : 'No reference photos added on the main page'
+                      painting
+                        ? 'Reference photos are not sent with painted edits in this version — only the picture and the painted area'
+                        : referenceCount > 0
+                          ? 'Also send your reference photos so the face stays consistent — point at one with @1, @2, … in an instruction'
+                          : 'No reference photos added on the main page'
                     }
                   >
                     <input
                       type="checkbox"
-                      checked={withReferences && referenceCount > 0}
-                      disabled={referenceCount === 0}
+                      checked={sendingReferences}
+                      disabled={referenceCount === 0 || painting}
                       onChange={(e) => setWithReferences(e.target.checked)}
                       className="accent-blue-500"
                     />
                     + reference photos
-                    {referenceCount === 0
+                    {referenceCount === 0 || painting
                       ? ''
                       : referencesSent < referenceCount
                         ? ` (${referencesSent} of ${referenceCount})`
@@ -743,7 +938,18 @@ export function EditStudio({
                   )}
                 </div>
               </div>
-              {marks.length > 0 && localOnly && prompt.trim().length > 0 && (
+              {paintStranded && (
+                <p className="mt-1.5 text-[11px] text-amber-400">
+                  Only Nano Banana 3 can edit inside a painted area — pick it in the Model menu to go on (your painted
+                  area is kept), or{' '}
+                  <button type="button" onClick={() => setTool('arrows')} className="underline hover:text-amber-300">
+                    use arrows with {studioModel.label}
+                  </button>
+                  .
+                </p>
+              )}
+              {paintBlocked && <p className="mt-1.5 text-[11px] text-amber-400">{paintBlocked}</p>}
+              {arrows.length > 0 && localOnly && prompt.trim().length > 0 && (
                 <p className="mt-1.5 text-[11px] text-amber-400">
                   Only changes around the arrows are kept — turn off “only around arrows” to apply this to the whole
                   picture.
@@ -752,7 +958,9 @@ export function EditStudio({
               {unsentMentions.length > 0 && (
                 <p className="mt-1.5 text-[11px] text-amber-400">
                   {unsentMentions.map((n) => `@${n}`).join(', ')}{' '}
-                  {referenceCount === 0
+                  {painting
+                    ? 'points at a reference photo — those are not sent with painted edits.'
+                    : referenceCount === 0
                     ? 'points at a reference photo, but none are added on the main page.'
                     : !sendingReferences
                       ? 'points at a reference photo — tick “+ reference photos” to send them along.'
@@ -764,7 +972,9 @@ export function EditStudio({
                 </p>
               )}
               <p className="mt-1.5 text-[10px] text-zinc-600">
-                {marks.length > 0 && !marksReady
+                {painting && !painted
+                  ? 'Paint the area that may change, say what should change inside it, then send'
+                  : arrows.length > 0 && !marksReady
                   ? 'Say what to do at each numbered arrow, then send'
                   : `Enter to send · Shift+Enter for a new line · up to ${settings.attemptsCap} tries per edit (Max attempts)`}
               </p>
@@ -784,6 +994,7 @@ function TurnView({
   onSelectVersion,
   onRetry,
   onStop,
+  onPaintAgain,
 }: {
   turn: EditTurn
   session: EditSession
@@ -792,6 +1003,8 @@ function TurnView({
   onSelectVersion: (versionId: string) => void
   onRetry: () => void
   onStop: () => void
+  // Puts a painted edit's area back on the picture, to edit inside it again
+  onPaintAgain?: () => void
 }) {
   const source = session.versions.find((v) => v.id === turn.sourceVersionId)
   const results = turn.resultVersionIds
@@ -814,7 +1027,7 @@ function TurnView({
             <PreviewImage
               full={turn.guideUrl}
               small={turn.guideSmallUrl}
-              alt="Where each change goes"
+              alt={turn.paint ? 'The painted area' : 'Where each change goes'}
               className="mb-2 max-h-40 rounded-xl border border-white/20"
             />
           )}
@@ -840,6 +1053,7 @@ function TurnView({
             {turn.withReferences ? ' · with references' : ''}
             {turn.localOnly && turn.marks.length > 0 ? ' · only around arrows' : ''}
             {turn.findObject ? ' · find the object' : ''}
+            {turn.paint ? ' · painted area' : ''}
           </p>
         </div>
       </div>
@@ -911,7 +1125,7 @@ function TurnView({
             {foundNote(turn, results)}
           </p>
         )}
-        {localNotes(turn, results).map((note) => (
+        {[...localNotes(turn, results), ...paintNotes(results)].map((note) => (
           <p key={note} className="mt-1.5 text-[11px] text-zinc-500">
             {note}
           </p>
@@ -927,6 +1141,16 @@ function TurnView({
             ↻ Try this edit again
           </button>
         )}
+        {!running && onPaintAgain && (
+          <button
+            type="button"
+            onClick={onPaintAgain}
+            title="Puts this painted area back on the picture, to change or to edit inside it again"
+            className="ml-1.5 mt-2 rounded-full border border-zinc-700 px-3 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+          >
+            🖌 Paint this area again
+          </button>
+        )}
       </div>
     </div>
   )
@@ -939,7 +1163,8 @@ function statusText(turn: EditTurn, got: number, refusals: number): string {
       if (refusals === 0) return 'Done on the first try.'
       // In a local edit, an answer can also be set aside because it changed
       // nothing at the arrows — not only because it was refused
-      return turn.localOnly && turn.marks.length > 0
+      // … and a painted edit's because it came back in another shape
+      return (turn.localOnly && turn.marks.length > 0) || turn.paint
         ? `Done in ${tries} — ${refusals} earlier ${refusals === 1 ? 'answer wasn’t' : 'answers weren’t'} usable.`
         : `Done in ${tries} — ${refusals} ${refusals === 1 ? 'was' : 'were'} turned down along the way.`
     case 'cap-reached':
@@ -995,6 +1220,29 @@ function localNotes(turn: EditTurn, results: EditVersion[]): string[] {
   }
   if (notes.length === 0) {
     notes.push('Only what changed around the arrows was kept — everything else is your original, pixel for pixel.')
+  }
+  return notes
+}
+
+// What a painted edit kept, in plain words
+function paintNotes(results: EditVersion[]): string[] {
+  const painted = results.filter((v) => v.paint)
+  if (painted.length === 0) return []
+  const notes: string[] = []
+  if (painted.some((v) => v.paint!.info.outsideChanged)) {
+    notes.push(
+      'The model changed things outside the painted area too — those were not taken. Check that the painted part still lines up with what is around it.',
+    )
+  } else {
+    notes.push('Only the painted area was taken from the model — everything else is your original, pixel for pixel.')
+  }
+  if (painted.some((v) => v.paint!.info.softer)) {
+    notes.push(
+      'The painted area was too large to send at its full size, so it went smaller: the painted part is a little softer than the rest. Painting a smaller area keeps it sharp.',
+    )
+  }
+  if (painted.every((v) => v.paint!.info.insideChange < 1)) {
+    notes.push('Hardly anything changed inside the painted area — try again, or say it differently.')
   }
   return notes
 }

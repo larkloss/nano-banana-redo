@@ -1,4 +1,4 @@
-import type { Provider, ThinkingChoice } from '../types'
+import type { ImageSize, Provider, ThinkingChoice } from '../types'
 
 export interface ModelInfo {
   id: string
@@ -26,6 +26,10 @@ export interface ModelInfo {
   aspectRatios: string[]
   // Short tag used in downloaded filenames, e.g. abigail-<filenameSlug>_<timestamp>_01.png
   filenameSlug: string
+  // Edits only where a mask allows ("hard mask-based editing": the picture
+  // and a black-and-white mask of the same size) — what painted edits in the
+  // edit studio are made with
+  supportsMaskEdit?: boolean
 }
 
 const EXTENDED_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1']
@@ -77,6 +81,7 @@ export const MODELS: ModelInfo[] = [
     supportsReferences: true,
     aspectRatios: EXTENDED_RATIOS,
     filenameSlug: 'nano-banana-3',
+    supportsMaskEdit: true,
   },
   {
     id: 'gemini-nano-banana-2.1',
@@ -228,6 +233,15 @@ export const MODELS: ModelInfo[] = [
 
 export function getModel(id: string): ModelInfo {
   return MODELS.find((m) => m.id === id) ?? MODELS[0]
+}
+
+// The answer size to ask a Gemini image model for, so that the answer comes
+// at about a picture's own resolution (part of it is pasted back into the
+// picture, and would look softer than the rest otherwise). By area, not by
+// the longer side: a long thin picture is no bigger.
+export function imageSizeForPixels(width: number, height: number): ImageSize {
+  const megapixels = (width * height) / 1e6
+  return megapixels > 5.5 ? '4K' : megapixels > 1.6 ? '2K' : '1K'
 }
 
 export function getProvider(id: string): Provider {
