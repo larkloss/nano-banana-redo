@@ -142,6 +142,21 @@ async function makeHelper(browser) {
         x.putImageData(img, 0, 0)
         return encode(c)
       },
+      // A base image, held against the picture it was made from: how many of
+      // its pixels are see-through at all, and how many are not the picture
+      // laid on white (to a level, for rounding)
+      async onWhite({ base, baseMime, original }) {
+        const [bm, om] = [await decode(base, baseMime), await decode(original)]
+        const b = pixels(bm).data, o = pixels(om).data
+        let clear = 0, off = 0, wasClear = 0
+        for (let i = 0; i < b.length; i += 4) {
+          if (b[i + 3] < 255) clear++
+          const a = o[i + 3] / 255
+          if (o[i + 3] < 255) wasClear++
+          for (let c = 0; c < 3; c++) if (Math.abs(b[i + c] - (o[i + c] * a + 255 * (1 - a))) > 1.5) { off++; break }
+        }
+        return { size: [bm.width, bm.height], same: bm.width === om.width && bm.height === om.height, clear, off, wasClear }
+      },
       // What was sent, measured: sizes, whether the mask is pure black and
       // white with white exactly where the brush went, and where in the
       // picture the base image comes from (`original`: the picture, when the
@@ -562,6 +577,7 @@ const sizeOfPart = (helper, part) => helper.evaluate(async ({ data, mime }) => {
 
     // What is kept
     check('the edit is done on the first try', /Done on the first try/.test(said), said.split('\n').find((l) => /Done|Gave|wrong/.test(l)))
+    check('a picture without see-through pixels gets no line about them', !/see-through/.test(said))
     const c1 = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(sent, [0, 0, 900, 600]))
     check('the kept version is the picture’s own size, a lossless PNG, identical to the source everywhere outside the paint', untouchedOutside(c1), kept(c1))
     check('… pasted into exactly the pixels that are white in the mask that was sent: not one black pixel changed, not one white pixel left', c1.stray === 0 && c1.unpasted === 0 && c1.changed === measured.white, `${c1.changed} changed, ${measured.white} white in the mask, ${c1.stray} stray, ${c1.unpasted} unpasted`)
@@ -1098,6 +1114,42 @@ const sizeOfPart = (helper, part) => helper.evaluate(async ({ data, mime }) => {
     const text = await apply(p, 'a picture with clear parts')
     const c = await compare(p, 'Original', 'Version 1', stroke, 12, maskOf(calls.paint[0], [0, 0, 900, 600]))
     check('a picture with transparency, answered as sent: no note about changes outside, and nothing outside the mask changed', /Done on the first try/.test(text) && !/outside the painted area too/.test(text) && /Only the painted area was taken/.test(text) && untouchedOutside(c) && c.stray === 0, kept(c))
+    // The model only takes a picture without see-through pixels: what is
+    // sent is the picture laid on white, and the painted part of what is
+    // kept is solid. Outside the paint it is as see-through as it was (the
+    // check above compares all four channels).
+    const sentBase = calls.paint[0].body.contents[0].parts[0].inlineData
+    const flat = await helper.evaluate((a) => window.tools.onWhite(a), { base: sentBase.data, baseMime: sentBase.mimeType, original: first })
+    check('a picture with see-through pixels is sent laid on white: not one see-through pixel in what the model gets', flat.same && flat.wasClear > 100000 && flat.clear === 0 && flat.off === 0, JSON.stringify(flat))
+    const solid = await p.evaluate(async ({ DLG, mask, GREEN }) => {
+      const imgs = [...document.querySelectorAll(`${DLG} section img`)]
+      const url = (alt) => { const i = imgs.find((i) => i.alt === alt); return i.dataset.full || i.src }
+      const px = async (source) => { const bm = await createImageBitmap(await (await fetch(source)).blob()); const cv = new OffscreenCanvas(bm.width, bm.height); const x = cv.getContext('2d'); x.drawImage(bm, 0, 0); return { W: bm.width, H: bm.height, d: x.getImageData(0, 0, bm.width, bm.height).data } }
+      const [o, r, m] = [await px(url('Original')), await px(url('Version 1')), await px(`data:image/png;base64,${mask}`)]
+      const W = o.W, H = o.H
+      const white = (x, y) => x >= 0 && y >= 0 && x < W && y < H && m.d[(y * W + x) * 4] > 127
+      // "Deep": white in the mask with only white for 8 px around (past the blend at the paint's edge)
+      const out = { deep: 0, deepSolidGreen: 0, deepWasClear: 0, edge: 0, edgeDark: 0, outsideAlphaChanged: 0 }
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4
+        if (!white(x, y)) { if (o.d[i + 3] !== r.d[i + 3]) out.outsideAlphaChanged++; continue }
+        const deep = white(x - 8, y) && white(x + 8, y) && white(x, y - 8) && white(x, y + 8) && white(x - 6, y - 6) && white(x + 6, y + 6) && white(x - 6, y + 6) && white(x + 6, y - 6)
+        const green = Math.abs(r.d[i] - GREEN[0]) <= 16 && Math.abs(r.d[i + 1] - GREEN[1]) <= 16 && Math.abs(r.d[i + 2] - GREEN[2]) <= 16
+        if (deep) {
+          out.deep++
+          if (o.d[i + 3] < 255) out.deepWasClear++
+          if (r.d[i + 3] === 255 && green) out.deepSolidGreen++
+        } else if (o.d[i + 3] === 0 && r.d[i + 3] >= 64) {
+          // At the paint's edge over a clear part: what shows there is the answer's colour, fading in — not darkened by what a clear pixel is stored as
+          out.edge++
+          if (!green) out.edgeDark++
+        }
+      }
+      return out
+    }, { DLG, mask: calls.paint[0].body.contents[0].parts[1].inlineData.data, GREEN })
+    check('… inside the painted area the kept picture is solid and the answer’s own, also where the picture was see-through; outside, not one pixel is more or less see-through than it was', solid.deep > 5000 && solid.deepWasClear > 1000 && solid.deepSolidGreen === solid.deep && solid.outsideAlphaChanged === 0, JSON.stringify(solid))
+    check('… and at the paint’s edge over a clear part the answer fades in in its own colour (no dark rim)', solid.edge > 50 && solid.edgeDark === 0, `${solid.edgeDark} of ${solid.edge} edge pixels off colour`)
+    check('… and the turn says that the painted part of a see-through picture becomes solid', /see-through parts/.test(text) && /painted part of the result is solid/.test(text), text.replace(/\s+/g, ' ').slice(-260))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await p.close()
   }
@@ -1111,6 +1163,16 @@ const sizeOfPart = (helper, part) => helper.evaluate(async ({ data, mime }) => {
     calls.script.push({ mode: 'on-white' })
     const text = await apply(p, 'answered on white')
     check('a picture with transparency, answered with its clear parts filled white: no note about changes outside', /Done on the first try/.test(text) && !/outside the painted area too/.test(text) && /Only the painted area was taken/.test(text))
+    {
+      // A see-through part alone is enough: paint that stays inside the
+      // solid third of the picture still has the whole picture sent — on white
+      await tool(p, 'Paint area').click().catch(() => undefined)
+      await paint(p, [0.8, 0.7], [0.9, 0.8])
+      const again = await apply(p, 'paint on the solid part only')
+      const sent = calls.paint[calls.paint.length - 1].body.contents[0].parts[0].inlineData
+      const flat = await helper.evaluate((a) => window.tools.onWhite(a), { base: sent.data, baseMime: sent.mimeType, original: first })
+      check('paint on a solid part of a see-through picture: what is sent has no see-through pixel either, and the turn says so', flat.clear === 0 && /see-through parts/.test(again), JSON.stringify(flat))
+    }
     check('no page errors', errors.length === 0, errors.join(' | '))
     await p.close()
   }

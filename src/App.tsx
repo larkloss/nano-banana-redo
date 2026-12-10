@@ -19,6 +19,8 @@ import { getModel } from './lib/models'
 import { MAX_XAI_SOURCES } from './lib/xai'
 import { MAX_OPENAI_SOURCES } from './lib/openai'
 import { uploadToImage } from './lib/imageUtils'
+import { goesThroughVertex, routeFor, useGoogleAccess } from './lib/googleAccess'
+import { VertexSignInBanner } from './components/settings/VertexSignInBanner'
 
 // More than this in one go is almost certainly a wrong folder
 const MAX_UPLOADS = 12
@@ -115,18 +117,20 @@ function App() {
         ? MAX_OPENAI_SOURCES
         : getModel(settings.modelId).maxReferences
   const mock = isMockMode()
-  const activeKeys = mock
-    ? apiKeys.filter(Boolean).length > 0
-      ? apiKeys.filter(Boolean)
-      : ['mock']
-    : apiKeys.filter(Boolean)
+  // How this model's requests travel: one lane per API key, or (Google's
+  // image models, when chosen in the settings panel) through Vertex AI
+  const googleAccess = useGoogleAccess()
+  const route = routeFor(settings.modelId, googleAccess, apiKeys.filter(Boolean), mock)
+  const activeKeys = route.via === 'none' ? [] : route.keys
+  const viaVertex = route.via === 'vertex'
   const runDisabledHint =
-    activeKeys.length === 0
-      ? provider === 'xai'
-        ? 'Set your xAI API key in the settings panel first.'
-        : provider === 'openai'
-          ? 'Set your OpenAI API key in the settings panel first.'
-          : 'Set your Google AI Studio API key in the settings panel first.'
+    route.via === 'none'
+      ? (route.problem ??
+        (provider === 'xai'
+          ? 'Set your xAI API key in the settings panel first.'
+          : provider === 'openai'
+            ? 'Set your OpenAI API key in the settings panel first.'
+            : 'Set your Google AI Studio API key in the settings panel first.'))
       : !effectivePrompt.trim()
         ? !isVideoModel && workspaceApi.workspace.mode === 'modular'
           ? 'The assembled prompt is empty — fill in or import prompt modules first.'
@@ -225,7 +229,14 @@ function App() {
           noun={noun}
           runLabel={runLabel}
           // (only as many reference photos as the model takes — the ones numbered in the strip)
-          onRun={() => void start(activeKeys, { ...settings, prompt: effectivePrompt }, references.slice(0, maxReferences))}
+          onRun={() =>
+            void start(
+              activeKeys,
+              { ...settings, prompt: effectivePrompt },
+              references.slice(0, maxReferences),
+              viaVertex,
+            )
+          }
           onStop={stop}
         />
         <Gallery
@@ -258,6 +269,8 @@ function App() {
           onClose={studio.close}
         />
       )}
+      {/* A Vertex AI run that is held up until someone signs in with Google (above the studio too) */}
+      <VertexSignInBanner />
       {picturesLost && (
         <div
           role="alert"
@@ -292,6 +305,8 @@ function App() {
         onUpdate={update}
         apiKeys={apiKeys}
         onApiKeyChange={setApiKey}
+        googleAccess={googleAccess}
+        viaVertex={goesThroughVertex(settings.modelId, googleAccess)}
         sync={sync}
         disabled={isRunning}
       />

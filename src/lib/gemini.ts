@@ -26,7 +26,7 @@ function getClient(apiKey: string): GoogleGenAI {
   return cachedClient
 }
 
-type Part = { text: string } | { inlineData: { mimeType: string; data: string } }
+export type Part = { text: string } | { inlineData: { mimeType: string; data: string } }
 
 const THINKING: Record<ThinkingChoice, ThinkingLevel> = {
   minimal: ThinkingLevel.MINIMAL,
@@ -36,15 +36,18 @@ const THINKING: Record<ThinkingChoice, ThinkingLevel> = {
 
 const capitalise = (text: string) => text[0].toUpperCase() + text.slice(1)
 
-export const callGenerate: GenerateCaller = async ({ apiKey, settings, references }, signal) => {
-  const ai = getClient(apiKey)
-  const model = getModel(settings.modelId)
+// What a request says, however it travels (the Gemini API here, Vertex AI
+// in vertex.ts): the reference pictures, then the prompt — and the system
+// instruction that goes beside them
+export function promptParts(
+  settings: Settings,
+  references: ParsedImagePart[],
+): { parts: Part[]; systemInstruction: string } {
   // "@2" in the prompt (or the system instruction) points at the second
   // reference: caption each picture so the model knows which is which
   const mentions = settings.imagesExplained
     ? { captions: false, prompt: settings.prompt, systemInstruction: settings.systemInstruction }
     : captionedReferences(settings.prompt, settings.systemInstruction, references.length)
-  const systemInstruction = mentions.systemInstruction.trim()
   const parts: Part[] = [
     ...references.flatMap((r, i): Part[] => [
       ...(mentions.captions ? [{ text: `${capitalise(referenceName(i + 1))}:` }] : []),
@@ -52,6 +55,20 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
     ]),
     { text: mentions.prompt },
   ]
+  return { parts, systemInstruction: mentions.systemInstruction.trim() }
+}
+
+// The same instruction for a model that rejects the systemInstruction field:
+// said first in the user's own turn, so it still applies
+export const withInstructionInFront = (systemInstruction: string, parts: Part[]): Part[] => [
+  { text: `Instructions:\n${systemInstruction}` },
+  ...parts,
+]
+
+export const callGenerate: GenerateCaller = async ({ apiKey, settings, references }, signal) => {
+  const ai = getClient(apiKey)
+  const model = getModel(settings.modelId)
+  const { parts, systemInstruction } = promptParts(settings, references)
 
   const imageConfig: Record<string, string> = {}
   if (settings.aspectRatio !== 'auto') imageConfig.aspectRatio = settings.aspectRatio
@@ -100,7 +117,7 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
     // Some image models reject the systemInstruction field; fall back to
     // prepending the instruction to the user content so it still applies.
     if (systemInstruction && isSystemInstructionUnsupported(err)) {
-      response = await doCall(null, [{ text: `Instructions:\n${systemInstruction}` }, ...parts])
+      response = await doCall(null, withInstructionInFront(systemInstruction, parts))
     } else {
       throw err
     }
@@ -123,7 +140,7 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
   }
 }
 
-function isSystemInstructionUnsupported(err: unknown): boolean {
+export function isSystemInstructionUnsupported(err: unknown): boolean {
   if (!(err instanceof Error)) return false
   const status = 'status' in err ? (err as { status?: unknown }).status : undefined
   return status === 400 && /(system|developer)[ _]instruction/i.test(err.message)

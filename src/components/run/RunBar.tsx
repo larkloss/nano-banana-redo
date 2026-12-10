@@ -55,7 +55,7 @@ export function RunBar({
       {isRunning && runState.lanes.length > 1 && (
         <div className="flex flex-wrap gap-2">
           {runState.lanes.map((laneState, i) => (
-            <LaneChip key={i} index={i} lane={laneState} />
+            <LaneChip key={i} index={i} lane={laneState} noun={runState.laneNoun ?? 'Key'} />
           ))}
         </div>
       )}
@@ -141,7 +141,7 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
   )
 }
 
-function LaneChip({ index, lane }: { index: number; lane: LaneState }) {
+function LaneChip({ index, lane, noun }: { index: number; lane: LaneState; noun: string }) {
   const style = {
     idle: 'border-zinc-700 text-zinc-500',
     running: 'border-blue-500/40 bg-blue-500/10 text-blue-300',
@@ -152,7 +152,7 @@ function LaneChip({ index, lane }: { index: number; lane: LaneState }) {
 
   return (
     <span className={`rounded-full border px-2.5 py-1 text-[10px] ${style}`} title={lane.lastReason ?? undefined}>
-      Key {index + 1}:{' '}
+      {noun} {index + 1}:{' '}
       {lane.status === 'running' && 'generating…'}
       {lane.status === 'idle' && 'waiting'}
       {lane.status === 'done' && 'finished'}

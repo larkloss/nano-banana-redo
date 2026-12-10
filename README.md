@@ -72,6 +72,38 @@ npm run dev
   the tab is closed (left-overs are removed the next time the app starts)
 - Settings, prompt, and API key persist across reloads (localStorage)
 
+## Vertex AI access (Google Cloud)
+
+Google's picture models can also be reached through **Vertex AI** in your own Google Cloud
+project instead of with a Gemini API key: choose **Vertex AI (Google Cloud)** under *API keys*
+in the settings panel. Requests then go straight from the browser to Vertex AI, signed in with
+your Google account, and two more settings appear under *Picture* that the Gemini API does not
+have: **People** (adults and children / adults only / let the model decide) and **Prominent
+people** (allowed / blocked). They are sent with every picture request — generations, studio
+edits and painted edits. OpenAI's and xAI's models, "find the object" and the video page are
+not affected; they keep using their keys.
+
+One-time setup (the panel has the same steps, with the address to copy):
+
+1. In the Google Cloud console, pick or create a project with billing and enable the
+   **Vertex AI API**. Its project ID goes into the panel.
+2. Give your Google account the **Vertex AI User** role in that project (a project's owner
+   already has it).
+3. Under *APIs & Services → Credentials*, create an **OAuth client ID** of the type *Web
+   application*, with the address of the hosted page as an *Authorised JavaScript origin*. The
+   client ID goes into the panel; no client secret is needed.
+4. While the consent screen is still in *Testing*, add your Google account as a test user.
+5. Allow pop-ups for the site, so that a long run can renew the sign-in on its own.
+
+Good to know:
+
+- It only works on the hosted site: Google does not sign in a page opened from disk.
+- Google signs a page in for about an hour at a time. The page renews the sign-in when it
+  runs out; if the browser holds the sign-in window back, the run pauses and a banner asks
+  for one click — nothing is lost, and Stop still works.
+- The project ID and client ID are kept in this browser only and are never synced. The
+  sign-in itself is not stored anywhere: it lives in the tab's memory and goes to Google only.
+
 ## Retry behavior
 
 | Outcome | Counts against the attempts cap | Action |

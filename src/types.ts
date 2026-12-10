@@ -157,6 +157,9 @@ export interface RunState {
   attempts: number
   cap: number
   lanes: LaneState[]
+  // What a lane is called where lanes are listed: "Key" (one per API key)
+  // when left out, "Request" for the parallel requests of a Vertex AI run
+  laneNoun?: string
   lastFailure: string | null
   errorMessage: string | null
 }

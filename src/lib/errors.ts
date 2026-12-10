@@ -45,6 +45,11 @@ export function classifyError(err: unknown): AttemptOutcome {
   const message = err instanceof Error ? err.message : String(err)
   const status = extractStatus(err, message)
 
+  // A refusal whose cause the caller knew (vertex.ts): said as that, with
+  // what to do about it — nothing a second try would change
+  const explained = (err as { explained?: unknown } | null)?.explained
+  if (typeof explained === 'string' && explained) return { kind: 'fatal', message: explained }
+
   if (isModerationMessage(message)) {
     // Providers that embed JSON get their own text pulled out; a caller that
     // already wrote a readable sentence (openai.ts) is shown as-is
