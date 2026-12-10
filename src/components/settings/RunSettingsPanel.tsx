@@ -31,6 +31,9 @@ interface Props {
   viaVertex: boolean
   sync: ReturnType<typeof usePromptFileSync>
   disabled: boolean
+  // A run or a studio edit is under way: how Google's models are reached
+  // stays as it is until it has ended
+  accessLocked: boolean
 }
 
 const SIZES = ['1K', '2K', '4K'] as const
@@ -76,6 +79,7 @@ export function RunSettingsPanel({
   viaVertex,
   sync,
   disabled,
+  accessLocked,
 }: Props) {
   const model = getModel(settings.modelId)
   const isGemini = model.provider === 'gemini'
@@ -510,7 +514,7 @@ export function RunSettingsPanel({
               <Chip
                 active={googleAccess.mode === 'key'}
                 onClick={() => setGoogleAccess({ mode: 'key' })}
-                disabled={disabled}
+                disabled={disabled || accessLocked}
                 wide
               >
                 Gemini API key
@@ -518,12 +522,17 @@ export function RunSettingsPanel({
               <Chip
                 active={googleAccess.mode === 'vertex'}
                 onClick={() => setGoogleAccess({ mode: 'vertex' })}
-                disabled={disabled}
+                disabled={disabled || accessLocked}
                 wide
               >
                 Vertex AI (Google Cloud)
               </Chip>
             </div>
+            {accessLocked && (
+              <p data-access-locked className="mt-1 text-[10px] leading-snug text-zinc-500">
+                Can be changed once the {disabled ? 'run' : 'edit'} under way has ended.
+              </p>
+            )}
             {googleAccess.mode === 'vertex' && (
               <p className="mt-1 text-[10px] leading-snug text-zinc-600">
                 The same models in your own Google Cloud project, signed in with Google instead of a key — and
@@ -535,7 +544,7 @@ export function RunSettingsPanel({
         )}
         {isGemini && googleAccess.mode === 'vertex' ? (
           <>
-            <VertexAccessSection access={googleAccess} disabled={disabled} />
+            <VertexAccessSection access={googleAccess} disabled={disabled || accessLocked} />
             <details className="rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
               <summary className="cursor-pointer select-none text-[11px] font-medium text-zinc-300">
                 Gemini API keys — still used by “find the object” and video

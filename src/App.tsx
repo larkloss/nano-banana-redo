@@ -309,6 +309,7 @@ function App() {
         viaVertex={goesThroughVertex(settings.modelId, googleAccess)}
         sync={sync}
         disabled={isRunning}
+        accessLocked={anyRunning}
       />
     </div>
   )

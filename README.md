@@ -130,9 +130,10 @@ Good to know:
   last minutes, while requests go on with the current one; if the browser holds the sign-in
   window back until the sign-in has run out, the run pauses and a banner asks for one click —
   nothing is lost, and Stop still works.
-- Changing the client ID, or choosing "Gemini API key", signs the page out of Google. Other
-  open tabs of the site follow the settings — a tab in the middle of a run when its run has
-  ended.
+- Changing the client ID, or choosing "Gemini API key", signs the page out of Google. While
+  a run or a studio edit is under way these settings are locked: it ends on the project and
+  sign-in it started with. Other open tabs of the site follow the settings — a tab in the
+  middle of a run or an edit when that has ended.
 - The project ID and client ID are kept in this browser only and are never synced. The
   sign-in itself is not stored anywhere: it lives in the tab's memory and goes to Google only.
 

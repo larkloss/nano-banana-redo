@@ -23,13 +23,20 @@ export function classifyResponse(parsed: ParsedResponse): AttemptOutcome {
     return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason}${said(parsed)}` }
   }
   // No picture, and the provider's own words about it: a refusal by another
-  // name (Google also ends such answers with OTHER or NO_IMAGE)
-  if (parsed.detail) {
+  // name (Google also ends such answers with OTHER or NO_IMAGE) — unless the
+  // answer ended for a reason that is none (it ran out of room, say) and the
+  // words name no filter: then they are passed on as what they are
+  const refusal =
+    Boolean(parsed.detail) &&
+    (!parsed.finishReason || !NOT_A_REFUSAL.has(parsed.finishReason) || /people filter/.test(parsed.detail!))
+  if (refusal) {
     return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason ?? 'no picture'}${said(parsed)}` }
   }
   const detail = parsed.text ? ` ("${truncate(parsed.text, 80)}")` : ''
-  return { kind: 'empty', reason: `No image in response${detail}` }
+  return { kind: 'empty', reason: `No image in response${detail}${said(parsed)}` }
 }
+
+const NOT_A_REFUSAL = new Set(['STOP', 'MAX_TOKENS', 'MALFORMED_FUNCTION_CALL'])
 
 const said = (parsed: ParsedResponse) => (parsed.detail ? ` — ${truncate(parsed.detail, 320)}` : '')
 
@@ -81,10 +88,13 @@ export function classifyError(err: unknown): AttemptOutcome {
 }
 
 function isAbortError(err: unknown): boolean {
-  return (
-    (err instanceof DOMException && err.name === 'AbortError') ||
-    (err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message)))
-  )
+  if (err instanceof DOMException && err.name === 'AbortError') return true
+  if (!(err instanceof Error)) return false
+  if (err.name === 'AbortError') return true
+  // An answer from the API (it has an HTTP status) is no Stop, whatever its
+  // text says — "the operation was aborted" is one of Google's own errors
+  if (typeof (err as { status?: unknown }).status === 'number') return false
+  return /abort/i.test(err.message)
 }
 
 function extractStatus(err: unknown, message: string): number | null {

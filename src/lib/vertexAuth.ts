@@ -114,6 +114,8 @@ const UNANSWERED =
 const WINDOW_ERROR =
   ' If Google’s window showed an error, the setup guide in the settings panel says what each one means.'
 
+const RAN_OUT = 'The sign-in has run out — Google signs a page in for about an hour at a time.'
+
 const BLOCKED =
   'The browser did not open Google’s sign-in window. Sign in with the button — and allow pop-ups for this site, ' +
   'so that a long run can renew the sign-in on its own.'
@@ -137,11 +139,7 @@ function accept(response: TokenResponse, clientId: string): string {
   expiryTimer = window.setTimeout(() => {
     if (token?.value !== value) return
     token = null
-    setState({
-      status: 'needed',
-      expiresAt: null,
-      message: 'The sign-in has run out — Google signs a page in for about an hour at a time.',
-    })
+    setState({ status: 'needed', expiresAt: null, message: RAN_OUT })
   }, expiresAt - Date.now())
   setState({ status: 'signed-in', expiresAt, message: null, before: true })
   const waiting = [...arrivals]
@@ -197,7 +195,10 @@ export function prepareSignIn(): void {
 
 // The token client (made for one OAuth client ID) and the sign-in whose
 // answer is awaited
-let client: { id: string; tokens: TokenClient } | null = null
+// (token clients are numbered: an answer from an earlier one — its window was
+// still open when the client ID was changed — is not the awaited one)
+let client: { id: string; number: number; tokens: TokenClient } | null = null
+let clientNumber = 0
 let pending: { resolve: (value: string) => void; reject: (problem: SignInProblem) => void } | null = null
 // Whether a token from a window nobody waits for any more is still taken
 // (yes after a sign-in that merely took long; no once the page signed out)
@@ -208,7 +209,22 @@ let lateTokensCount = true
 // signing in, and says what the window said
 function lateAnswer(problem: SignInProblem): void {
   if (state.status !== 'signing-in' || attempt) return
-  setState({ status: problem.needsClick ? 'needed' : 'error', expiresAt: null, message: problem.message })
+  failed(problem)
+}
+
+// A sign-in did not go through: said. While the sign-in from before still
+// works (a renewal on the side), also that requests go on with it — so that
+// pictures still arriving under "sign-in needed" are no puzzle.
+function failed(problem: SignInProblem): void {
+  const goesOn =
+    token && token.expiresAt - Date.now() > LEAST_LEFT_MS
+      ? ` Requests go on with the current sign-in until ${clock(token.expiresAt - LEAST_LEFT_MS)}, then wait for you.`
+      : ''
+  setState({
+    status: problem.needsClick ? 'needed' : 'error',
+    expiresAt: null,
+    message: `${problem.message}${goesOn}`,
+  })
 }
 
 function problemOf(code: string | undefined, detail: string | undefined): SignInProblem {
@@ -227,25 +243,42 @@ function problemOf(code: string | undefined, detail: string | undefined): SignIn
 
 function tokenClient(oauth2: GoogleOauth2, clientId: string): TokenClient {
   if (client?.id !== clientId) {
+    const number = ++clientNumber
+    // The sign-in this client's answer is for, if it is still awaited
+    const takeAwaited = () => {
+      if (client?.number !== number) return null
+      const awaited = pending
+      pending = null
+      return awaited
+    }
     client = {
       id: clientId,
+      number,
       tokens: oauth2.initTokenClient({
         client_id: clientId,
         scope: SCOPE,
         callback: (response) => {
-          const awaited = pending
-          pending = null
+          const current = client?.number === number
+          const awaited = takeAwaited()
           if (!response.access_token) {
             const problem = problemOf(response.error, response.error_description)
             if (awaited) awaited.reject(problem)
-            else lateAnswer(problem)
+            else if (current) lateAnswer(problem)
             return
           }
           // A token nobody may use any more — the page was signed out since
           // its window opened, the client ID is another one now, or Vertex
-          // AI is no longer the access — is given straight back
+          // AI is no longer the access — is given straight back. Not while
+          // requests are waiting for a sign-in, though: a run under way gets
+          // the token it was started with a right to, and can end.
           const access = getGoogleAccess()
-          if (access.mode !== 'vertex' || access.clientId !== clientId || (!awaited && !lateTokensCount)) {
+          const waitedFor = arrivals.size > 0 || attemptAwaited > 0
+          if (
+            !current ||
+            access.clientId !== clientId ||
+            (access.mode !== 'vertex' && !waitedFor) ||
+            (!awaited && !lateTokensCount)
+          ) {
             try {
               oauth2.revoke(response.access_token)
             } catch {
@@ -259,11 +292,11 @@ function tokenClient(oauth2: GoogleOauth2, clientId: string): TokenClient {
           awaited?.resolve(value)
         },
         error_callback: (error) => {
-          const awaited = pending
-          pending = null
+          const current = client?.number === number
+          const awaited = takeAwaited()
           const problem = problemOf(error.type, error.message)
           if (awaited) awaited.reject(problem)
-          else lateAnswer(problem)
+          else if (current) lateAnswer(problem)
         },
       }),
     }
@@ -335,22 +368,15 @@ async function signInOnce(fromClick: boolean): Promise<string> {
     // (replaced by a newer sign-in: that one says how it went. And a token
     // may have arrived meanwhile, from a window that was given up on.)
     if (problem.unanswered) {
-      // (still "signing in": the window may be open, with someone reading it)
-      if (state.status === 'signing-in') setState({ message: UNANSWERED })
-    } else if (!problem.replaced && state.status !== 'signed-in') {
-      // A renewal on the side that did not go through, while the old
-      // sign-in still works: said, so that pictures still arriving under
-      // "sign-in needed" are no puzzle
-      const goesOn =
-        token && token.expiresAt - Date.now() > LEAST_LEFT_MS
-          ? ` Requests go on with the current sign-in until ${clock(token.expiresAt - LEAST_LEFT_MS)}, then wait for you.`
-          : ''
-      setState({
-        status: problem.needsClick ? 'needed' : 'error',
-        expiresAt: null,
-        message: `${problem.message}${goesOn}`,
-      })
-    }
+      if (state.status === 'signing-in') {
+        // With requests waiting for it, still "signing in": the window may
+        // be open, with someone reading it. With none (a renewal on the
+        // side, or the run has ended meanwhile), the page does not go on
+        // saying so — an answer that still comes counts all the same.
+        if (attemptAwaited > 0 || arrivals.size > 0) setState({ message: UNANSWERED })
+        else notSigningIn()
+      }
+    } else if (!problem.replaced && state.status !== 'signed-in') failed(problem)
     throw problem
   }
 }
@@ -402,8 +428,10 @@ function giveUpQuietSignIn(): void {
     pending = null
     awaited.reject(new SignInProblem('Stopped.', true, true))
   } else {
-    // (Google's script is still loading: the sign-in is not to ask once it has)
+    // (Google's script is still loading: the sign-in is not to ask once it
+    // has — and the next run does not wait for it, but starts its own)
     givenUpNumber = signInNumber
+    attempt = null
   }
   notSigningIn()
 }
@@ -414,7 +442,7 @@ function notSigningIn(): void {
   setState({
     status: token ? 'signed-in' : state.before ? 'needed' : 'signed-out',
     expiresAt: token?.expiresAt ?? null,
-    message: null,
+    message: !token && state.before ? RAN_OUT : null,
   })
 }
 

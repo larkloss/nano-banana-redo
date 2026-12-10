@@ -134,7 +134,8 @@ async function makeHelper(browser) {
 //   page       which built page (the one under test, or the one from before)
 //   gis        how the stand-in sign-in behaves to begin with
 //   noScript   Google's script can't be fetched at all
-async function open(browser, helper, pictures, { access = {}, settings = {}, keys = {}, cloud = false, local = false, page = PAGE, gis = {}, noScript = false } = {}) {
+//   scriptDelay  … or takes this long to arrive (ms)
+async function open(browser, helper, pictures, { access = {}, settings = {}, keys = {}, cloud = false, local = false, page = PAGE, gis = {}, noScript = false, scriptDelay = 0 } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 950 } })
   await context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => undefined)
   const p = await context.newPage()
@@ -173,8 +174,9 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
     }
     return route.fulfill({ status: 404, body: '' })
   })
-  await context.route('https://accounts.google.com/**', (route) => {
+  await context.route('https://accounts.google.com/**', async (route) => {
     net.gisLoads++
+    if (scriptDelay) await sleep(scriptDelay)
     return noScript ? route.abort() : route.fulfill({ contentType: 'text/javascript', body: FAKE_GIS })
   })
   const answer = async (route, calls) => {
@@ -204,6 +206,8 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
     const json = (payload, status = 200) => route.fulfill(status === 200 && streamed
       ? { status, headers: cors, contentType: 'text/event-stream', body: next.cut ? events(payload).slice(0, 300) : events(payload) }
       : { status, headers: cors, contentType: 'application/json', body: JSON.stringify(payload) }).catch(() => undefined)
+    // (an answer given as it is to arrive: for what the shapes above don't cover)
+    if (next.raw) return route.fulfill({ status: 200, headers: cors, contentType: streamed ? 'text/event-stream' : 'application/json', body: next.raw }).catch(() => undefined)
     if (next.status) return json({ error: { code: next.status, message: next.message || '', status: next.name || '', ...(next.details ? { details: next.details } : {}) } }, next.status)
     if (next.block) return json({ promptFeedback: { blockReason: next.block, ...(next.said ? { blockReasonMessage: next.said } : {}) } })
     if (next.finish) return json({ candidates: [{ content: { parts: [] }, finishReason: next.finish, ...(next.said ? { finishMessage: next.said } : {}) }] })
@@ -864,6 +868,100 @@ const image = (call) => config(call).imageConfig || {}
     await sleep(3200)
     const late = await gisState(p)
     check('… likewise a token from a window opened for a client ID that has been changed since', late.granted.length === 2 && late.revoked.includes(late.granted[1]) && (await stateOf(p)).status !== 'signed-in', `${late.revoked.length} revoked · ${(await stateOf(p)).text.slice(0, 40)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+
+  // ---- 4e. The access stays as it is during a studio edit; a run that starts while Google's script loads ----
+  {
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    await run(p)
+    await openStudio(p)
+    const project = p.locator('aside input[aria-label="Google Cloud project ID"]')
+    const locks = async () => ({
+      key: await chip(p, 'Gemini API key').isDisabled(),
+      vertex: await chip(p, 'Vertex AI \\(Google Cloud\\)').isDisabled(),
+      project: await project.isDisabled(),
+      client: await p.locator('aside input[aria-label="OAuth client ID"]').isDisabled(),
+      lanes: await chip(p, '2').isDisabled(),
+      note: await p.locator('aside [data-access-locked]').innerText().catch(() => ''),
+    })
+    const idle = await locks()
+    net.script.push({ hold: true })
+    await apply(p, 'make it warmer', { wait: false })
+    for (let i = 0; i < 100 && net.held.length < 1; i++) await sleep(50)
+    const during = await locks()
+    check('while a studio edit is under way, how Google’s models are reached can’t be changed: both choices, the project ID, the client ID and “requests at a time” are locked, with a line saying until when', !idle.key && !idle.project && !idle.note && during.key && during.vertex && during.project && during.client && during.lanes && /once the edit under way has ended/.test(during.note), JSON.stringify(during))
+    // (the sign-in itself stays within reach: a run may need the click)
+    check('… the sign-in button of the panel is not locked', (await panelState(p).locator('button').isDisabled()) === false)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    const closed = await locks()
+    check('… also with the studio closed while the edit goes on', closed.key && closed.project && (await p.locator('button', { hasText: /Edit in progress/ }).count()) === 1, JSON.stringify(closed))
+    net.held.splice(0).forEach((release) => release())
+    await p.waitForFunction(() => !document.querySelector('aside [data-access-locked]'), null, { timeout: 30000 })
+    const after = await locks()
+    check('… and free again when the edit has ended, which went to the project it started with', !after.key && !after.project && !after.lanes && net.vertex.length === 2 && net.vertex[1].url.includes(`/projects/${PROJECT}/`), JSON.stringify(after))
+
+    // An answer of the API that talks of "aborted" is not taken for the user's Stop
+    net.script.push({ status: 400, name: 'FAILED_PRECONDITION', message: 'The operation was aborted.' })
+    const bar = await run(p)
+    check('an error of the API whose text says “aborted” is shown as that error — not as a stopped run or a missing key', /Request rejected \(400\)\. The operation was aborted\./.test(bar) && !/Stopped|API key/.test(bar), short(bar, 160))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // Google's script takes six seconds to arrive; a run is started and stopped meanwhile, then started again
+    const { p, net, errors, context } = await open(browser, helper, pictures, { scriptDelay: 6000 })
+    let ended = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await sleep(700)
+    await p.locator('main button', { hasText: /^Stop$/ }).click()
+    await p.waitForFunction((before) => window.__ended > before, ended)
+    const stopped = await stateOf(p)
+    ended = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 }).catch(() => undefined)
+    const gis = await gisState(p)
+    check('a run stopped while Google’s script was still loading leaves nothing behind: the next run signs in by itself (once) and gets its picture, with no click', /All 1 image are ready/.test(await barText(p)) && gis.calls.length === 1 && net.vertex.length === 1 && (await banner(p).count()) === 0 && stopped.status === 'signed-out', `${gis.calls.length} sign-in(s), ${net.vertex.length} request(s), stopped: ${stopped.status}, banners: ${await p.evaluate(() => window.__banners)}, ${short(await barText(p), 60)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // A renewal on the side (the token is in its last minutes) whose window never answers
+    const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { expiresIn: 299 } })
+    await signInButton(p).click()
+    await p.waitForSelector('aside [data-vertex-state="signed-in"]')
+    await setGis(p, { mode: 'hang' })
+    const bar = await run(p)
+    const renewing = await stateOf(p)
+    await sleep(21000)
+    const later = await stateOf(p)
+    check('a renewal on the side that never answers does not leave the panel on “Signing in” after the run: it says again until when the sign-in lasts', /All 1 image are ready/.test(bar) && renewing.status === 'signing-in' && later.status === 'signed-in' && /Signed in until/.test(later.text) && (await gisState(p)).calls.length === 2, `${renewing.status} → ${later.text.slice(0, 40)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // What a stream may hold besides a picture
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { imageSize: '4K', attemptsCap: 1 } })
+    const event = (chunk) => `data: ${JSON.stringify(chunk)}\r\n\r\n`
+    net.script.push({ raw: event({ candidates: [{ content: { role: 'model', parts: [] }, finishMessage: 'Unable to show the generated image. Support codes: 39322892' }] }) })
+    let bar = await run(p)
+    check('Google’s words in a stream count also when no ending is named with them: the try is said to be turned down by the people filter, not “cut off”', /the last try turned down by Google’s people filter \(people or faces are not allowed by the request’s settings\)/.test(bar) && !/cut off/.test(bar), short(bar, 200))
+    net.script.push({ finish: 'MAX_TOKENS', said: 'The answer ran out of room before the picture.' })
+    bar = await run(p)
+    const title = await p.evaluate(() => [...document.querySelectorAll('main [title]')].map((el) => el.title).find((t) => /ran out of room/.test(t)) || '')
+    check('an answer that ended for a reason that is no refusal is not called one: “came back without a picture”, with Google’s words behind it', /the last try came back without a picture/.test(bar) && !/filter/.test(bar) && /No image in response — Google said: The answer ran out of room before the picture\./.test(title), `${short(bar, 90)} · ${short(title, 120)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // The sign-in turned down inside a stream
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { imageSize: '4K', attemptsCap: 3 } })
+    net.script.push({ raw: `data: ${JSON.stringify({ error: { code: 401, message: 'Request had invalid authentication credentials.', status: 'UNAUTHENTICATED' } })}\r\n\r\n` })
+    const bar = await run(p)
+    const gis = await gisState(p)
+    check('a sign-in turned down in the middle of a streamed answer is dropped: the next try signs in anew and brings the picture', /All 1 image are ready/.test(bar) && net.vertex.length === 2 && gis.granted.length === 2 && bearer(net.vertex[0]) === gis.granted[0] && bearer(net.vertex[1]) === gis.granted[1], `${net.vertex.length} requests, ${gis.granted.length} sign-ins · ${short(bar, 80)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }

@@ -191,8 +191,10 @@ export async function vertexGenerate(
   // pictures (`enough`): this request is not needed then. Once it is on its
   // way, only Stop ends it.
   const whileWaiting = either(signal, options.enough)
+  // (the token the last request went out with)
+  let token = ''
   const send = async (payload: string) => {
-    let token = await getAccessToken(whileWaiting)
+    token = await getAccessToken(whileWaiting)
     let response = await post(token, payload)
     if (response.status === 401) {
       void response.body?.cancel().catch(() => undefined)
@@ -254,26 +256,44 @@ export async function vertexGenerate(
   // A stream can end in an error of its own. (If the picture had arrived
   // whole before it, the picture is kept.)
   if (answer.error && images.length === 0) {
-    fail(streamStatus(answer.error), JSON.stringify({ error: answer.error }), payload)
+    const status = streamStatus(answer.error)
+    if (status === 401) {
+      // The sign-in stopped being good half-way: dropped, and the next try
+      // gets a new one the usual way (a failed try, not the end of the run)
+      dropToken(token)
+      throw Object.assign(new Error(JSON.stringify({ error: answer.error })), {
+        status: 503,
+        hint: 'Google stopped accepting the sign-in half-way through the answer',
+      })
+    }
+    fail(status, JSON.stringify({ error: answer.error }), payload)
   }
+  const detail = refusalDetail(candidate?.finishMessage ?? answer.promptFeedback?.blockReasonMessage)
   // … or simply stop, with neither a picture nor a word on why
-  if (options.stream && images.length === 0 && !candidate?.finishReason && !answer.promptFeedback?.blockReason) {
+  if (
+    options.stream &&
+    images.length === 0 &&
+    !candidate?.finishReason &&
+    !answer.promptFeedback?.blockReason &&
+    !detail
+  ) {
     return { images: [], finishReason: 'STOP', text: 'the answer was cut off' }
   }
   return {
     images,
     blockReason: answer.promptFeedback?.blockReason,
     finishReason: candidate?.finishReason,
-    detail: refusalDetail(candidate?.finishMessage ?? answer.promptFeedback?.blockReasonMessage),
+    detail,
     text: text || undefined,
   }
 }
 
 // The HTTP status an error inside a stream stands for: its code where that
-// is one, otherwise what its name says ("try again" for the ones that pass)
+// is one the rest of the app has a meaning for (errors.ts), otherwise what
+// its name says ("try again" for the ones that pass)
 function streamStatus(error: { code?: unknown; status?: unknown }): number {
   const code = Number(error.code)
-  if (Number.isInteger(code) && code >= 400 && code <= 599) return code
+  if ([400, 401, 403, 404, 429].includes(code) || (Number.isInteger(code) && code >= 500 && code <= 599)) return code
   const name = typeof error.status === 'string' ? error.status : ''
   if (name === 'RESOURCE_EXHAUSTED') return 429
   if (name === 'INVALID_ARGUMENT' || name === 'FAILED_PRECONDITION') return 400

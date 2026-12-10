@@ -17,7 +17,7 @@ import { cropFromFrame, frameForModel, frameTo, learnShape, marksInFrame, type F
 import type { PaintStroke } from '../lib/paint'
 import type { PaintEditInfo } from '../lib/paintEdit'
 import { createPaintEditor, makePaintCaller } from '../lib/paintEditClient'
-import { getGoogleAccess, routeFor } from '../lib/googleAccess'
+import { getGoogleAccess, holdGoogleAccess, routeFor } from '../lib/googleAccess'
 import { peopleConfig } from '../lib/vertex'
 
 // One picture's edit history. Version 0 is the picture the chain started
@@ -223,6 +223,9 @@ export function useEditStudio({ settings, references, onResult }: Options) {
 
       busyRef.current = true
       cancelledRef.current = false
+      // (the edit keeps the project and sign-in it starts with, whatever
+      // another tab changes meanwhile — from before its pictures are read)
+      const releaseAccess = vertex ? holdGoogleAccess() : null
       setPreparing(true)
       patchSession(sessionId, (s) => ({ ...s, turns: [...s.turns.filter((t) => t.id !== turn.id), turn] }))
       setRunningTurn({ sessionId, turnId: turn.id })
@@ -466,6 +469,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         else finishTurn({ status: 'error', errorMessage: err instanceof Error ? err.message : String(err) })
       } finally {
         if (job) job.release()
+        releaseAccess?.()
         busyRef.current = false
         setPreparing(false)
         setRunningTurn(null)
