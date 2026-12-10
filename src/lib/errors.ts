@@ -17,14 +17,16 @@ export function classifyResponse(parsed: ParsedResponse): AttemptOutcome {
     return { kind: 'success', images: parsed.images }
   }
   if (parsed.blockReason && parsed.blockReason !== 'BLOCKED_REASON_UNSPECIFIED') {
-    return { kind: 'moderation', reason: `Prompt blocked: ${parsed.blockReason}` }
+    return { kind: 'moderation', reason: `Prompt blocked: ${parsed.blockReason}${said(parsed)}` }
   }
   if (parsed.finishReason && MODERATION_FINISH_REASONS.has(parsed.finishReason)) {
-    return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason}` }
+    return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason}${said(parsed)}` }
   }
   const detail = parsed.text ? ` ("${truncate(parsed.text, 80)}")` : ''
   return { kind: 'empty', reason: `No image in response${detail}` }
 }
+
+const said = (parsed: ParsedResponse) => (parsed.detail ? ` — ${truncate(parsed.detail, 320)}` : '')
 
 // Some providers report a blocked generation as an HTTP error rather than a
 // finish reason (xAI answers 400 with {"code":"imagine:content-moderated"}).
@@ -59,7 +61,9 @@ export function classifyError(err: unknown): AttemptOutcome {
     return { kind: 'transient', reason: 'Rate limited (429)', retryDelayMs: extractRetryDelayMs(message) }
   }
   if (status !== null && status >= 500) {
-    return { kind: 'transient', reason: `Server error (${status})` }
+    // (what the caller knows about it, said if the run gives up over it)
+    const hint = (err as { hint?: unknown } | null)?.hint
+    return { kind: 'transient', reason: `Server error (${status})${typeof hint === 'string' && hint ? ` — ${hint}` : ''}` }
   }
   if (status === 400 || status === 401 || status === 403 || status === 404) {
     return { kind: 'fatal', message: fatalHint(status, message) }
@@ -99,9 +103,12 @@ function fatalHint(status: number, message: string): string {
 }
 
 function extractApiMessage(message: string): string | null {
-  // Gemini nests the text under "message"; xAI puts it in "error"
-  const m = message.match(/"message"\s*:\s*"([^"]+)"/) ?? message.match(/"error"\s*:\s*"([^"]+)"/)
-  return m ? m[1] : null
+  // Gemini nests the text under "message"; xAI puts it in "error". The text
+  // is a JSON string: a quotation mark inside it is written \" and is not
+  // its end
+  const m =
+    message.match(/"message"\s*:\s*"((?:[^"\\]|\\.)+)"/) ?? message.match(/"error"\s*:\s*"((?:[^"\\]|\\.)+)"/)
+  return m ? m[1].replace(/\\n/g, ' ').replace(/\\(.)/g, '$1') : null
 }
 
 function truncate(s: string, max: number): string {

@@ -86,18 +86,44 @@ not affected; they keep using their keys.
 One-time setup (the panel has the same steps, with the address to copy):
 
 1. In the Google Cloud console, pick or create a project with billing and enable the
-   **Vertex AI API**. Its project ID goes into the panel.
-2. Give your Google account the **Vertex AI User** role in that project (a project's owner
-   already has it).
-3. Under *APIs & Services → Credentials*, create an **OAuth client ID** of the type *Web
-   application*, with the address of the hosted page as an *Authorised JavaScript origin*. The
-   client ID goes into the panel; no client secret is needed.
-4. While the consent screen is still in *Testing*, add your Google account as a test user.
+   **Vertex AI API** (the console may call it "Gemini platform API"; its fixed name is
+   `aiplatform.googleapis.com`). The project's ID — not its name — goes into the panel.
+2. Give your Google account the role `roles/aiplatform.user` in that project (shown as "Agent
+   Platform User", formerly "Vertex AI User"). A project's owner already has it; anyone else
+   also needs "Service Usage Consumer".
+3. In the same project, under *APIs & Services → Credentials* (the console asks you to set
+   up the consent screen first: any app name, your e-mail), create an **OAuth client ID**
+   of the type *Web application*, with the address of the hosted page as an *Authorised
+   JavaScript origin*. The client ID goes into the panel; no client secret is needed.
+4. The consent screen: with the audience *Internal* (possible when the project belongs to an
+   organisation) nothing more is needed; while it is *External* and in *Testing*, add your
+   Google account as a test user (Google then asks for your consent again every seven days).
 5. Allow pop-ups for the site, so that a long run can renew the sign-in on its own.
 
 Good to know:
 
 - It only works on the hosted site: Google does not sign in a page opened from disk.
+- If this browser is signed in to more than one Google account, fill in the account's e-mail
+  in the panel: otherwise the hourly renewal stops at "choose an account" and the run waits.
+- If Google's sign-in window shows an error instead of a sign-in, the error names the cause:
+  `origin_mismatch` (the page's address is not among the client's authorised JavaScript
+  origins), `invalid_client` (the client ID is wrong), `access_denied` (the consent screen is
+  in Testing and the account is not a test user). The panel's guide lists them too.
+- The two people settings are permissions, not exemptions: Google's filters still apply. When
+  Google says which filter turned a picture down (children, prominent people), the page says
+  so. If a model refuses the request over "Prominent people: Allowed" or over the request for
+  a lossless PNG, the page sends it again without that field (leaving the first out means
+  "allowed" as well) and carries on.
+- "Adults and children" may need Google to approve the project for it; if pictures with
+  children keep being refused, that is why.
+- With more than one request at a time, a studio edit and a run for a single picture are sent
+  that many times at once — you get, and pay for, that many results.
+- Not yet tried against Google from the deployed site. If the sign-in window says the origin
+  is not allowed although the address is listed exactly, the first thing to relax is the
+  Worker's `Referrer-Policy: same-origin` header (`worker/index.ts`), to
+  `strict-origin-when-cross-origin`.
+- 4K pictures are asked for as a stream, as Google advises for large pictures; the picture is
+  the same.
 - Google signs a page in for about an hour at a time. The page renews the sign-in when it
   runs out; if the browser holds the sign-in window back, the run pauses and a banner asks
   for one click — nothing is lost, and Stop still works.

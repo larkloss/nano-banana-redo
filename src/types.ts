@@ -257,6 +257,8 @@ export interface ParsedResponse {
   images: ParsedImagePart[]
   blockReason?: string
   finishReason?: string
+  // The provider's own words about a refusal, where it gives any
+  detail?: string
   text?: string
 }
 

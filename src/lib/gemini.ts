@@ -11,6 +11,10 @@ export interface GenerateParams {
   // single-image fallback). Needed when the prompt talks about the other
   // images, e.g. the arrow guide of a marked edit.
   singleSourcePrompt?: string
+  // Aborted once the run has every picture it asked for. A request that is
+  // still only waiting for something (the Google sign-in, see vertex.ts) has
+  // no reason to go out then. Requests under way are not ended by it.
+  enough?: AbortSignal
 }
 
 export type GenerateCaller = (params: GenerateParams, signal: AbortSignal) => Promise<ParsedResponse>

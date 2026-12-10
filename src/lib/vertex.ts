@@ -36,7 +36,8 @@ export function peopleConfig(settings: Pick<Settings, 'vertexPeople' | 'vertexPr
   }
 }
 
-// Opaque answers are JPEGs unless a PNG is asked for: always asked for
+// Opaque answers are JPEGs unless a PNG is asked for: always asked for —
+// until a model refuses the request over it (see `leftOut`)
 export const PNG_ANSWER = { imageOutputOptions: { mimeType: 'image/png' } }
 
 interface ApiPart {
@@ -45,8 +46,102 @@ interface ApiPart {
   inlineData?: { mimeType?: string; data?: string }
 }
 interface ApiResponse {
-  candidates?: { content?: { parts?: ApiPart[] }; finishReason?: string }[]
-  promptFeedback?: { blockReason?: string }
+  candidates?: { content?: { parts?: ApiPart[] }; finishReason?: string; finishMessage?: string }[]
+  promptFeedback?: { blockReason?: string; blockReasonMessage?: string }
+  // (a stream can end in an error of its own)
+  error?: { code?: number; message?: string }
+}
+
+// What a model turned out not to take, for as long as this page is open:
+// 'png' — the request for a lossless answer; 'prominent' — being told that
+// prominent people are allowed (which is what leaving it out means, too)
+type Optional = 'png' | 'prominent'
+const leftOut = new Map<string, Set<Optional>>()
+
+// The request without those fields. "Prominent people: blocked" is never
+// taken out: that would quietly allow what the user turned off.
+function without(body: string, fields: Set<Optional> | undefined): string {
+  if (!fields?.size) return body
+  const request = JSON.parse(body) as { generationConfig?: { imageConfig?: Record<string, unknown> } }
+  const config = request.generationConfig?.imageConfig
+  if (!config) return body
+  let changed = false
+  if (fields.has('png') && 'imageOutputOptions' in config) {
+    delete config.imageOutputOptions
+    changed = true
+  }
+  if (fields.has('prominent') && config.prominentPeople === 'ALLOW_PROMINENT_PEOPLE') {
+    delete config.prominentPeople
+    changed = true
+  }
+  return changed ? JSON.stringify(request) : body
+}
+
+// Which of those fields a refusal (400) names, if the request has it to
+// leave out
+function refusedField(text: string, body: string): Optional | null {
+  if (/image.?output.?options/i.test(text) && body.includes('"imageOutputOptions"')) return 'png'
+  if (/prominent.?people/i.test(text) && body.includes('"prominentPeople":"ALLOW_PROMINENT_PEOPLE"')) return 'prominent'
+  return null
+}
+
+// Google's own words about a refused picture or prompt, with — where its
+// support code is one of the people filters' — what that filter is. (The
+// codes: Google Cloud's "Responsible AI for Gemini image generation".)
+const PEOPLE_FILTERS: [RegExp, string][] = [
+  [/\b(58061214|17301594)\b/, 'children are not allowed for this request or project'],
+  [/\b(29310472|15236754)\b/, 'a prominent person was recognised'],
+  [/\b64151117\b/, 'a prominent person or a child was recognised'],
+  [/\b39322892\b/, 'people or faces are not allowed by the request’s settings'],
+]
+export function refusalDetail(said: string | undefined): string | undefined {
+  const text = said?.replace(/\s+/g, ' ').trim()
+  if (!text) return undefined
+  const filter = PEOPLE_FILTERS.find(([code]) => code.test(text))
+  const short = text.length > 200 ? `${text.slice(0, 200)}…` : text
+  return filter ? `Google’s people filter: ${filter[1]}. Google said: ${short}` : `Google said: ${short}`
+}
+
+// An answer as it arrives: one JSON object — or, from a streamed request, a
+// row of them ("data:" events, or a JSON array), whose parts belong together
+function readAnswer(text: string): ApiResponse {
+  const trimmed = text.trim()
+  let chunks: ApiResponse[]
+  if (trimmed.startsWith('{')) chunks = [JSON.parse(trimmed) as ApiResponse]
+  else if (trimmed.startsWith('[')) chunks = JSON.parse(trimmed) as ApiResponse[]
+  else {
+    chunks = trimmed
+      .split(/\r?\n\r?\n/)
+      .map((event) =>
+        event
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5))
+          .join('\n')
+          .trim(),
+      )
+      .filter((data) => data && data !== '[DONE]')
+      .map((data) => JSON.parse(data) as ApiResponse)
+  }
+  const parts: ApiPart[] = []
+  const whole: ApiResponse = { candidates: [{ content: { parts } }] }
+  for (const chunk of chunks) {
+    if (chunk.error) whole.error = chunk.error
+    if (chunk.promptFeedback) whole.promptFeedback = { ...whole.promptFeedback, ...chunk.promptFeedback }
+    const candidate = chunk.candidates?.[0]
+    if (!candidate) continue
+    if (candidate.finishReason) whole.candidates![0].finishReason = candidate.finishReason
+    if (candidate.finishMessage) whole.candidates![0].finishMessage = candidate.finishMessage
+    for (const part of candidate.content?.parts ?? []) {
+      // (text arrives a few words at a time: put back together)
+      const last = parts[parts.length - 1]
+      const textOnly = (p: ApiPart) => typeof p.text === 'string' && !p.inlineData
+      if (last && textOnly(last) && textOnly(part) && Boolean(last.thought) === Boolean(part.thought)) {
+        parts[parts.length - 1] = { ...last, text: `${last.text}${part.text}` }
+      } else parts.push(part)
+    }
+  }
+  return whole
 }
 
 // Sends one request (`body`: the JSON, ready made) to a model, by the name
@@ -59,41 +154,84 @@ interface ApiResponse {
 // A request the API turns away as not signed in (401) is no failed attempt:
 // the token is dropped, a new one is got the usual way (which may wait for a
 // click), and the request goes out once more.
-export async function vertexGenerate(modelId: string, body: string, signal: AbortSignal): Promise<ParsedResponse> {
+//
+// Nor is one it turns away as broken (400) over a field the request can do
+// without (`leftOut`): it goes out again without it — a refused request
+// costs nothing — and the model is not sent that field again.
+//
+// `stream`: for the largest pictures. Google's advice for 4K and up is the
+// streaming request, since the plain one can time out on its side (503)
+// while the picture is still being made; the picture itself is the same.
+export async function vertexGenerate(
+  modelId: string,
+  body: string,
+  signal: AbortSignal,
+  options: { stream?: boolean; enough?: AbortSignal } = {},
+): Promise<ParsedResponse> {
   const model = getModel(modelId)
   const { projectId } = getGoogleAccess()
   const name = model.vertexId ?? model.id
   const project = `${API}/projects/${encodeURIComponent(projectId)}/locations/global`
-  const url = `${project}/publishers/google/models/${name}:generateContent`
-  const post = (token: string) =>
+  const url = `${project}/publishers/google/models/${name}:${
+    options.stream ? 'streamGenerateContent?alt=sse' : 'generateContent'
+  }`
+  const post = (token: string, payload: string) =>
     fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body,
+      body: payload,
       signal,
     })
-  let token = await getAccessToken(signal)
-  let response = await post(token)
-  if (response.status === 401) {
-    void response.body?.cancel().catch(() => undefined)
-    dropToken(token)
-    token = await getAccessToken(signal)
-    response = await post(token)
-    // (turned away again: this token is no good either, and is not kept as a sign-in)
-    if (response.status === 401) dropToken(token)
+  // The wait for a sign-in ends on Stop — and when the run has all its
+  // pictures (`enough`): this request is not needed then. Once it is on its
+  // way, only Stop ends it.
+  const whileWaiting = either(signal, options.enough)
+  const send = async (payload: string) => {
+    let token = await getAccessToken(whileWaiting)
+    let response = await post(token, payload)
+    if (response.status === 401) {
+      void response.body?.cancel().catch(() => undefined)
+      dropToken(token)
+      token = await getAccessToken(whileWaiting)
+      response = await post(token, payload)
+      // (turned away again: this token is no good either, and is not kept as a sign-in)
+      if (response.status === 401) dropToken(token)
+    }
+    return response
   }
-  if (!response.ok) {
+  const fail = (status: number, text: string): never => {
+    const explained = explain(status, text, projectId, name)
+    // (a 4K picture that Google did not get ready in time: said with the give-up)
+    const hint =
+      status >= 500 && options.stream ? 'Google may not have had the 4K picture ready in time: try again, or 2K' : ''
+    throw Object.assign(new Error(text || `HTTP ${status}`), { status, explained, ...(hint ? { hint } : {}) })
+  }
+
+  let payload = without(body, leftOut.get(name))
+  let response = await send(payload)
+  // (at most once per field there is to leave out)
+  for (let round = 0; round < 2 && response.status === 400; round++) {
     const text = (await response.text().catch(() => '')).trim()
-    const explained = explain(response.status, text, projectId, name)
-    throw Object.assign(new Error(text || `HTTP ${response.status}`), { status: response.status, explained })
+    const field = refusedField(text, payload)
+    if (!field) fail(400, text)
+    const fields = new Set(leftOut.get(name)).add(field!)
+    payload = without(payload, fields)
+    response = await send(payload)
+    // (went through without it: that field was why)
+    if (response.ok) leftOut.set(name, fields)
   }
+  if (!response.ok) fail(response.status, (await response.text().catch(() => '')).trim())
+
   let answer: ApiResponse
   try {
-    answer = (await response.json()) as ApiResponse
+    answer = readAnswer(await response.text())
   } catch (err) {
     if (signal.aborted) throw err
+    // (a connection lost half-way is for the retry engine: tried again)
+    if (err instanceof TypeError) throw err
     return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
   }
+  if (answer.error) fail(answer.error.code ?? 500, JSON.stringify({ error: answer.error }))
   const candidate = answer.candidates?.[0]
   // The model's thinking arrives as parts of its own (Gemini 3 Pro Image
   // even sends the pictures it tried on the way): not results
@@ -111,8 +249,22 @@ export async function vertexGenerate(modelId: string, body: string, signal: Abor
     images,
     blockReason: answer.promptFeedback?.blockReason,
     finishReason: candidate?.finishReason,
+    detail: refusalDetail(candidate?.finishMessage ?? answer.promptFeedback?.blockReasonMessage),
     text: text || undefined,
   }
+}
+
+// A signal that is aborted when either of two is
+function either(a: AbortSignal, b: AbortSignal | undefined): AbortSignal {
+  if (!b) return a
+  const both = new AbortController()
+  const abort = () => both.abort()
+  if (a.aborted || b.aborted) abort()
+  else {
+    a.addEventListener('abort', abort, { once: true })
+    b.addEventListener('abort', abort, { once: true })
+  }
+  return both.signal
 }
 
 // What the API itself said, out of its JSON
@@ -124,6 +276,10 @@ function apiMessage(text: string): string {
 
 // The refusals with a known cause, as what they are and what to do. Anything
 // else is left to the general wording (errors.ts).
+//
+// Google has renamed things in its console more than once; the names that
+// stay are the service's (aiplatform.googleapis.com) and the role's
+// (roles/aiplatform.user), so those are said too.
 function explain(status: number, text: string, projectId: string, model: string): string | undefined {
   const said = apiMessage(text)
   const google = said ? ` Google said: ${said}` : ''
@@ -135,8 +291,8 @@ function explain(status: number, text: string, projectId: string, model: string)
   }
   if (status === 400 && /prominent.?people/i.test(text)) {
     return (
-      'Google did not accept the “Prominent people” setting for this request — choose the other one in the ' +
-      `settings panel (Picture → Prominent people).${google}`
+      'Google did not accept “Prominent people: Blocked” for this model — only “Allowed” can be used with it ' +
+      `(settings panel, Picture → Prominent people).${google}`
     )
   }
   if (status === 401) {
@@ -148,8 +304,10 @@ function explain(status: number, text: string, projectId: string, model: string)
   if (status === 403) {
     if (/SERVICE_DISABLED|has not been used in project|it is disabled|API is not enabled/i.test(text)) {
       return (
-        `The Vertex AI API is not enabled in the project “${projectId}”. Enable “Vertex AI API” for it in the ` +
-        'Google Cloud console (APIs & Services → Library), wait a minute or two, then try again.'
+        `The Vertex AI API (aiplatform.googleapis.com) is not enabled — in the project “${projectId}”, or in the ` +
+        'project the OAuth client ID was created in, if that is another one: Google’s words below name it. ' +
+        'Enable it there in the Google Cloud console (APIs & Services → Library), wait a minute or two, then try ' +
+        `again.${google}`
       )
     }
     if (/BILLING_DISABLED|billing/i.test(text)) {
@@ -162,8 +320,9 @@ function explain(status: number, text: string, projectId: string, model: string)
       )
     }
     return (
-      `This Google account may not use Vertex AI in the project “${projectId}”. Give it the “Vertex AI User” role ` +
-      `(IAM & Admin → IAM in the Google Cloud console) — or check that the Project ID is right.${google}`
+      `This Google account may not use Vertex AI in the project “${projectId}”. Give it the role ` +
+      'roles/aiplatform.user (shown as “Agent Platform User”, formerly “Vertex AI User”; IAM & Admin → IAM in ' +
+      `the Google Cloud console) — or check that the Project ID is right.${google}`
     )
   }
   if (status === 404) {
@@ -177,7 +336,7 @@ function explain(status: number, text: string, projectId: string, model: string)
 
 // The Vertex AI counterpart of callGenerate (gemini.ts): the same inputs,
 // the same result shape
-export const callGenerateVertex: GenerateCaller = async ({ settings, references }, signal) => {
+export const callGenerateVertex: GenerateCaller = async ({ settings, references, enough }, signal) => {
   const model = getModel(settings.modelId)
   const { parts, systemInstruction } = promptParts(settings, references)
 
@@ -213,13 +372,17 @@ export const callGenerateVertex: GenerateCaller = async ({ settings, references 
       },
     })
 
+  // (4K: asked for as a stream, see vertexGenerate)
+  const stream = model.supportsImageSize && settings.imageSize === '4K'
+
   try {
-    return await vertexGenerate(settings.modelId, body(systemInstruction || null, parts), signal)
+    return await vertexGenerate(settings.modelId, body(systemInstruction || null, parts), signal, { stream, enough })
   } catch (err) {
     // A model that rejects the systemInstruction field gets the instruction
     // in front of the user content instead, so it still applies
     if (systemInstruction && isSystemInstructionUnsupported(err)) {
-      return vertexGenerate(settings.modelId, body(null, withInstructionInFront(systemInstruction, parts)), signal)
+      const parts2 = withInstructionInFront(systemInstruction, parts)
+      return vertexGenerate(settings.modelId, body(null, parts2), signal, { stream, enough })
     }
     throw err
   }

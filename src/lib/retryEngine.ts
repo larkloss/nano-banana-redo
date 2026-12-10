@@ -34,6 +34,8 @@ export async function runGeneration(
   const shared = { collected: 0, attemptsStarted: 0, attemptsCompleted: 0 }
   const fatalMessages: string[] = []
   const prefix = params.lanePrefix ?? ((lane: number) => `Key ${lane + 1}: `)
+  // Told to the callers when the last picture is in (GenerateParams.enough)
+  const enough = new AbortController()
 
   const laneEvent = (lane: number, status: LaneStatus, reason?: string, backoffUntil?: number) =>
     onEvent({ type: 'lane', lane, status, reason, backoffUntil })
@@ -45,6 +47,7 @@ export async function runGeneration(
       settings: params.settings,
       references: params.references,
       singleSourcePrompt: params.singleSourcePrompt,
+      enough: enough.signal,
     }
 
     while (true) {
@@ -77,6 +80,7 @@ export async function runGeneration(
             shared.collected += 1
             onEvent({ type: 'image', image, attempt: shared.attemptsCompleted, lane })
           }
+          if (shared.collected >= targetCount) enough.abort()
           onEvent({
             type: 'progress',
             collected: shared.collected,
@@ -123,6 +127,13 @@ export async function runGeneration(
           return 'fatal'
         }
         case 'aborted':
+          // (not Stop: a request that never went out, because the others
+          // brought the last picture while it waited — no try, lane done)
+          if (!signal.aborted && enough.signal.aborted) {
+            shared.attemptsStarted -= 1
+            laneEvent(lane, 'done')
+            return 'done'
+          }
           return 'stopped'
       }
     }

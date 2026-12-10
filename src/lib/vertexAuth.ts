@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { canSignIn, getGoogleAccess } from './googleAccess'
+import { canSignIn, getGoogleAccess, onGoogleAccessChange } from './googleAccess'
 
 // Signing in with Google for Vertex AI (Google Identity Services, the
 // "token model": a popup hands this page a short-lived access token).
@@ -13,7 +13,9 @@ import { canSignIn, getGoogleAccess } from './googleAccess'
 // when access was granted before. A browser may refuse to open a popup that
 // no click asked for. So whoever needs a token calls getAccessToken, which
 //   - hands out the current one while it has a few minutes left,
-//   - otherwise asks for a new one (one sign-in, however many are asking),
+//   - in its last minutes still hands it out, and asks for a new one on the
+//     side (once): a run goes on while there is a token that works,
+//   - without one, asks for a new one (one sign-in, however many are asking),
 //   - and, when that can't be done without a click, waits: the state says a
 //     sign-in is needed, the page shows a button, and the wait ends when a
 //     token has arrived — or when the caller's run is stopped.
@@ -21,8 +23,13 @@ import { canSignIn, getGoogleAccess } from './googleAccess'
 
 const SCRIPT_URL = 'https://accounts.google.com/gsi/client'
 const SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
-// A token is handed out while it has at least this long left
+// With less than this left, a new token is asked for
 const MARGIN_MS = 5 * 60 * 1000
+// … and with less than this left, the old one is no longer handed out
+const LEAST_LEFT_MS = 60 * 1000
+// Requests held up by a sign-in for longer than this are said to be waiting
+// (the banner): a renewal that goes through by itself is quicker
+const HOLD_NOTICE_MS = 2500
 // A sign-in no click asked for that has not answered after this long is
 // taken for one that needs a click (its answer still counts if it comes)
 const QUIET_PATIENCE_MS = 20_000
@@ -60,9 +67,11 @@ export interface SignInState {
   message: string | null
   // Requests are held up until someone signs in
   waiting: boolean
+  // This tab has been signed in before (a sign-in is then needed "again")
+  before: boolean
 }
 
-let state: SignInState = { status: 'signed-out', expiresAt: null, message: null, waiting: false }
+let state: SignInState = { status: 'signed-out', expiresAt: null, message: null, waiting: false, before: false }
 const listeners = new Set<() => void>()
 
 function setState(patch: Partial<SignInState>): void {
@@ -86,6 +95,9 @@ class SignInProblem extends Error {
   needsClick: boolean
   // Another sign-in took this one's place: nothing to report
   replaced: boolean
+  // Google's window has simply not answered yet (someone may still be
+  // reading it): not a failure, the sign-in is still "under way"
+  unanswered = false
   constructor(message: string, needsClick: boolean, replaced = false) {
     super(message)
     this.needsClick = needsClick
@@ -93,22 +105,34 @@ class SignInProblem extends Error {
   }
 }
 
+const UNANSWERED =
+  'Google’s window has not answered yet. If you don’t see it, open it again with the button — and if it shows an ' +
+  'error, the setup guide below says what each one means.'
+
+// Google's window shows its own error page for a setup mistake, and tells
+// this page nothing: where to look it up
+const WINDOW_ERROR =
+  ' If Google’s window showed an error, the setup guide in the settings panel says what each one means.'
+
 const BLOCKED =
   'The browser did not open Google’s sign-in window by itself. Sign in with the button — and allow pop-ups for ' +
   'this site, so that a long run can renew the sign-in on its own.'
 
 // --- the token --------------------------------------------------------------
 
-let token: { value: string; expiresAt: number } | null = null
+// (`clientId`: the OAuth client it was got with)
+let token: { value: string; expiresAt: number; clientId: string } | null = null
+// The token a new one was already asked for on the side
+let renewalTriedFor: string | null = null
 let expiryTimer: number | undefined
 // Whoever waits for a token that takes a click
 const arrivals = new Set<(value: string) => void>()
 
-function accept(response: TokenResponse): string {
+function accept(response: TokenResponse, clientId: string): string {
   const value = response.access_token!
   const seconds = Number(response.expires_in)
   const expiresAt = Date.now() + (Number.isFinite(seconds) && seconds > 0 ? seconds : 3600) * 1000
-  token = { value, expiresAt }
+  token = { value, expiresAt, clientId }
   clearTimeout(expiryTimer)
   expiryTimer = window.setTimeout(() => {
     if (token?.value !== value) return
@@ -119,7 +143,7 @@ function accept(response: TokenResponse): string {
       message: 'The sign-in has run out — Google signs a page in for about an hour at a time.',
     })
   }, expiresAt - Date.now())
-  setState({ status: 'signed-in', expiresAt, message: null })
+  setState({ status: 'signed-in', expiresAt, message: null, before: true })
   const waiting = [...arrivals]
   arrivals.clear()
   waiting.forEach((resolve) => resolve(value))
@@ -179,7 +203,7 @@ let pending: { resolve: (value: string) => void; reject: (problem: SignInProblem
 function problemOf(code: string | undefined, detail: string | undefined): SignInProblem {
   if (code === 'popup_failed_to_open') return new SignInProblem(BLOCKED, true)
   if (code === 'popup_closed' || code === 'user_cancel') {
-    return new SignInProblem('The sign-in window was closed before it finished.', true)
+    return new SignInProblem(`The sign-in window was closed before it finished.${WINDOW_ERROR}`, true)
   }
   if (code === 'interaction_required' || code === 'login_required' || code === 'consent_required') {
     return new SignInProblem('Google needs you to sign in again.', true)
@@ -202,7 +226,7 @@ function tokenClient(oauth2: GoogleOauth2, clientId: string): TokenClient {
           pending = null
           // (a token that comes after its sign-in was given up on still counts)
           if (response.access_token) {
-            const value = accept(response)
+            const value = accept(response, clientId)
             awaited?.resolve(value)
           } else {
             awaited?.reject(problemOf(response.error, response.error_description))
@@ -241,7 +265,9 @@ function ask(oauth2: GoogleOauth2, clientId: string, email: string, fromClick: b
       timer = window.setTimeout(() => {
         if (pending !== mine) return
         pending = null
-        reject(new SignInProblem('Google’s sign-in window did not finish by itself.', true))
+        const problem = new SignInProblem('Google’s sign-in window has not answered yet.', true)
+        problem.unanswered = true
+        reject(problem)
       }, QUIET_PATIENCE_MS)
     }
     try {
@@ -254,8 +280,11 @@ function ask(oauth2: GoogleOauth2, clientId: string, email: string, fromClick: b
   })
 }
 
-// The sign-in under way, shared by everyone who wants a token
+// The sign-in under way, shared by everyone who wants a token — whether a
+// click started it, and how many requests are waiting for it
 let attempt: Promise<string> | null = null
+let attemptFromClick = false
+let attemptAwaited = 0
 
 async function signInOnce(fromClick: boolean): Promise<string> {
   try {
@@ -269,7 +298,10 @@ async function signInOnce(fromClick: boolean): Promise<string> {
       err instanceof SignInProblem ? err : new SignInProblem(err instanceof Error ? err.message : String(err), false)
     // (replaced by a newer sign-in: that one says how it went. And a token
     // may have arrived meanwhile, from a window that was given up on.)
-    if (!problem.replaced && state.status !== 'signed-in') {
+    if (problem.unanswered) {
+      // (still "signing in": the window may be open, with someone reading it)
+      if (state.status === 'signing-in') setState({ message: UNANSWERED })
+    } else if (!problem.replaced && state.status !== 'signed-in') {
       setState({ status: problem.needsClick ? 'needed' : 'error', expiresAt: null, message: problem.message })
     }
     throw problem
@@ -279,6 +311,7 @@ async function signInOnce(fromClick: boolean): Promise<string> {
 function startSignIn(fromClick: boolean): Promise<string> {
   const mine = signInOnce(fromClick)
   attempt = mine
+  attemptFromClick = fromClick
   const over = () => {
     if (attempt === mine) attempt = null
   }
@@ -308,27 +341,76 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pro
   })
 }
 
+// Requests held up by a sign-in, and said to be (`waiting`, the banner)
+let held = 0
+
+// A sign-in no click asked for, with nobody waiting for it any more (the
+// run was stopped): given up, so that the next run starts its own — from
+// its click, which may open a window. (If Google's window answers after
+// all, the token still counts.)
+function giveUpQuietSignIn(): void {
+  if (!attempt || attemptFromClick || attemptAwaited > 0 || !pending) return
+  const awaited = pending
+  pending = null
+  awaited.reject(new SignInProblem('Stopped.', true, true))
+  if (state.status === 'signing-in') {
+    setState({ status: token ? 'signed-in' : 'signed-out', expiresAt: token?.expiresAt ?? null, message: null })
+  }
+}
+
 // A token that is good for a request made now. Does not fail because a
 // sign-in takes a click: it waits for the click (see above). Ends with an
 // AbortError when `signal` is aborted.
 export async function getAccessToken(signal?: AbortSignal): Promise<string> {
   if (signal?.aborted) throw new DOMException('Stopped', 'AbortError')
-  if (token && token.expiresAt - Date.now() > MARGIN_MS) return token.value
-  try {
-    // (the newest there is, however long it lasts)
-    return await untilAborted(attempt ?? startSignIn(false), signal)
-  } catch (err) {
-    if (signal?.aborted) throw err
+  const left = token ? token.expiresAt - Date.now() : 0
+  if (token && left > MARGIN_MS) return token.value
+  if (token && left > LEAST_LEFT_MS) {
+    // Still good: used — and a new one is asked for on the side, once. If
+    // that takes a click, the panel says so while the run goes on.
+    if (!attempt && renewalTriedFor !== token.value) {
+      renewalTriedFor = token.value
+      void startSignIn(false).catch(() => undefined)
+    }
+    return token.value
+  }
+
+  let holding = false
+  const hold = () => {
+    if (holding) return
+    holding = true
+    held += 1
+    if (held === 1) setState({ waiting: true })
+  }
+  const release = () => {
+    if (!holding) return
+    holding = false
+    held -= 1
+    if (held === 0) setState({ waiting: false })
   }
   let arrived: (value: string) => void = () => undefined
-  const arrival = new Promise<string>((resolve) => (arrived = resolve))
-  arrivals.add(arrived)
-  setState({ waiting: true })
+  const notice = window.setTimeout(hold, HOLD_NOTICE_MS)
   try {
+    const signingIn = attempt ?? startSignIn(false)
+    attemptAwaited += 1
+    try {
+      // (the newest there is, however long it lasts)
+      return await untilAborted(signingIn, signal)
+    } catch (err) {
+      if (signal?.aborted) throw err
+    } finally {
+      attemptAwaited -= 1
+      if (signal?.aborted && attempt === signingIn) giveUpQuietSignIn()
+    }
+    // It takes a click: wait for the token that click brings
+    hold()
+    const arrival = new Promise<string>((resolve) => (arrived = resolve))
+    arrivals.add(arrived)
     return await untilAborted(arrival, signal)
   } finally {
+    clearTimeout(notice)
     arrivals.delete(arrived)
-    if (arrivals.size === 0) setState({ waiting: false })
+    release()
   }
 }
 
@@ -366,3 +448,13 @@ export async function signOut(): Promise<void> {
     // and runs out by itself within the hour
   }
 }
+
+// A sign-in belongs to the OAuth client it was made with, and to Vertex AI
+// being the way in: when the client ID is changed, or the access is switched
+// to "Gemini API key" — here or in another tab — it is given back
+onGoogleAccessChange(() => {
+  if (!token && !pending) return
+  const { mode, clientId } = getGoogleAccess()
+  const mine = token?.clientId ?? client?.id
+  if (mode !== 'vertex' || (mine !== undefined && clientId !== mine)) void signOut()
+})

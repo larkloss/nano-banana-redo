@@ -40,6 +40,12 @@ export function VertexAccessSection({ access, disabled }: Props) {
           aria-label="Google Cloud project ID"
           className={INPUT}
         />
+        {access.projectId && !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(access.projectId) && !/^\d+$/.test(access.projectId) && (
+          <p data-vertex-hint="project" className="mt-1 text-[10px] text-amber-400/90">
+            This does not look like a project ID (small letters, digits and hyphens, like my-project-123) — the
+            console shows it next to the project’s name.
+          </p>
+        )}
       </Field>
       <Field label="OAuth client ID">
         <input
@@ -53,6 +59,11 @@ export function VertexAccessSection({ access, disabled }: Props) {
           aria-label="OAuth client ID"
           className={INPUT}
         />
+        {access.clientId && !/\.apps\.googleusercontent\.com$/.test(access.clientId) && (
+          <p data-vertex-hint="client" className="mt-1 text-[10px] text-amber-400/90">
+            A client ID ends in .apps.googleusercontent.com — this may be the client secret, which is not needed.
+          </p>
+        )}
       </Field>
       <Field label="Google account · optional">
         <input
@@ -66,7 +77,10 @@ export function VertexAccessSection({ access, disabled }: Props) {
           aria-label="Google account e-mail"
           className={INPUT}
         />
-        <p className="mt-1 text-[10px] text-zinc-600">Skips the “choose an account” step when signing in.</p>
+        <p className="mt-1 text-[10px] text-zinc-600">
+          Skips the “choose an account” step when signing in. Fill it in if this browser is signed in to more than
+          one Google account — otherwise the hourly renewal stops at that step and the run waits for you.
+        </p>
       </Field>
       <Field label="Requests at a time">
         <div className="grid grid-cols-3 gap-1.5">
@@ -84,7 +98,8 @@ export function VertexAccessSection({ access, disabled }: Props) {
         </div>
         <p className="mt-1 text-[10px] text-zinc-600">
           What a second and third API key do with Gemini keys. More than one only helps while the project’s quota
-          allows it.
+          allows it. With 2 or 3, a studio edit — and a run for a single picture — is sent 2 or 3 times at once:
+          you get, and pay for, 2 or 3 results.
         </p>
       </Field>
 
@@ -123,7 +138,7 @@ function SignInRow({ hosted, ready }: { hosted: boolean; ready: boolean }) {
     'signed-out': 'Not signed in',
     'signing-in': 'Signing in — see Google’s window…',
     'signed-in': `Signed in until ${state.expiresAt ? clock(state.expiresAt) : 'later'}`,
-    needed: 'Sign-in needed again',
+    needed: state.before ? 'Sign-in needed again' : 'Sign-in needed',
     error: 'Sign-in failed',
   }[state.status]
   return (
@@ -137,7 +152,7 @@ function SignInRow({ hosted, ready }: { hosted: boolean; ready: boolean }) {
             className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1.5 text-[10px] text-zinc-300 hover:bg-zinc-800"
             title="Takes this page’s access back at Google and forgets the sign-in"
           >
-            Sign out
+            Sign out of Google
           </button>
         ) : (
           <button
@@ -179,15 +194,28 @@ function SetupGuide({ hosted }: { hosted: boolean }) {
       <ol className="mt-2 list-decimal space-y-1.5 pl-4 leading-snug">
         <li>
           In the Google Cloud console, pick (or create) a project with billing, and enable the{' '}
-          <b className="text-zinc-300">Vertex AI API</b> for it. Its project ID goes in the first box above.
+          <b className="text-zinc-300">Vertex AI API</b> for it — the console may call it “Gemini platform API”;
+          its fixed name is <code className="text-zinc-300">aiplatform.googleapis.com</code> (
+          <a
+            href="https://console.cloud.google.com/apis/enableflow?apiid=aiplatform.googleapis.com"
+            target="_blank"
+            rel="noreferrer"
+            className="text-blue-400 underline"
+          >
+            Google’s page for enabling it
+          </a>
+          ). The project’s ID — not its name — goes in the first box above.
         </li>
         <li>
-          Your Google account needs the <b className="text-zinc-300">Vertex AI User</b> role in that project (the
-          owner of a project has it already).
+          Your Google account needs the role <code className="text-zinc-300">roles/aiplatform.user</code> in that
+          project (shown as “Agent Platform User”, formerly “Vertex AI User”). The owner of a project has it
+          already; anyone else also needs “Service Usage Consumer”.
         </li>
         <li>
-          Under <i>APIs &amp; Services → Credentials</i>, create an <b className="text-zinc-300">OAuth client ID</b>{' '}
-          of the type <b className="text-zinc-300">Web application</b>. Add this page’s address as an{' '}
+          In the same project, under <i>APIs &amp; Services → Credentials</i> (the console asks you to set up the
+          consent screen first: any app name, your e-mail), create an{' '}
+          <b className="text-zinc-300">OAuth client ID</b> of the type{' '}
+          <b className="text-zinc-300">Web application</b>. Add this page’s address as an{' '}
           <i>Authorised JavaScript origin</i>:
           {hosted ? (
             <span className="mt-1 flex items-center gap-1.5">
@@ -210,8 +238,11 @@ function SetupGuide({ hosted }: { hosted: boolean }) {
           The client ID it gives you goes in the second box above. No client secret is needed.
         </li>
         <li>
-          While the project’s consent screen is still in <i>Testing</i>, add your own Google account as a{' '}
-          <b className="text-zinc-300">test user</b> there.
+          The consent screen: with the audience <i>Internal</i> (possible when the project belongs to an
+          organisation) nothing more is needed. While it is <i>External</i> and in <i>Testing</i>, add your own
+          Google account as a <b className="text-zinc-300">test user</b> there — Google then asks for your consent
+          again every seven days. The first time, its window may say “Google hasn’t verified this app”: choose
+          Continue.
         </li>
         <li>
           Allow pop-ups for this site in the browser: Google signs a page in for about an hour at a time, and a long
@@ -219,6 +250,21 @@ function SetupGuide({ hosted }: { hosted: boolean }) {
           back, the run waits and a banner asks for one click.
         </li>
       </ol>
+      <p className="mt-2 font-medium text-zinc-300">If Google’s window shows an error</p>
+      <ul data-vertex-window-errors className="mt-1 list-disc space-y-1 pl-4 leading-snug">
+        <li>
+          <code className="text-zinc-300">origin_mismatch</code> — this page’s address is not among the client’s
+          authorised JavaScript origins (step 3; a change there can take a few minutes).
+        </li>
+        <li>
+          <code className="text-zinc-300">invalid_client</code> — the OAuth client ID above is not right.
+        </li>
+        <li>
+          <code className="text-zinc-300">access_denied</code> or “Access blocked” — the consent screen is in
+          Testing and your account is not a test user (step 4); <code className="text-zinc-300">org_internal</code>{' '}
+          — the audience is Internal and the account is not in the organisation.
+        </li>
+      </ul>
       <p className="mt-2 leading-snug text-zinc-500">
         It only works on the hosted site, not from a file opened from disk. “Find the object” and video keep using
         a Gemini API key.

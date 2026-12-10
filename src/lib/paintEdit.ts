@@ -108,6 +108,9 @@ export interface PaintEditInfo {
   // The picture is see-through in the part that was sent: the model saw it
   // on white, and the painted part of the result is solid
   flattened: boolean
+  // The answer came as a JPEG (a lossless one is what is asked for): the
+  // painted part carries its compression
+  jpeg?: boolean
 }
 
 export type PaintComposite =
@@ -407,6 +410,7 @@ export async function composePaintEdit(job: PaintJob, answer: Blob): Promise<Pai
         insideChange: count > 0 ? changed / (count * 3) : 0,
         feather,
         flattened: job.flattened,
+        jpeg: answer.type === 'image/jpeg',
       },
     }
   } finally {

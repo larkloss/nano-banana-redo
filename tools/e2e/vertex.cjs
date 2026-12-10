@@ -186,10 +186,27 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
     const next = net.script.shift() || {}
     if (next.wait) await sleep(next.wait)
     if (next.hold) await new Promise((resolve) => net.held.push(resolve))
-    const json = (payload, status = 200) => route.fulfill({ status, headers: cors, contentType: 'application/json', body: JSON.stringify(payload) }).catch(() => undefined)
+    // A streamed request (":streamGenerateContent?alt=sse") is answered as a stream: the parts one event each, text in two halves, the finish reason last
+    const streamed = /:streamGenerateContent\?alt=sse$/.test(call.url)
+    const events = (payload) => {
+      const candidate = payload.candidates?.[0]
+      const chunks = []
+      if (payload.promptFeedback) chunks.push({ promptFeedback: payload.promptFeedback })
+      for (const part of candidate?.content?.parts || []) {
+        if (typeof part.text === 'string' && part.text.length > 3) {
+          const half = Math.ceil(part.text.length / 2)
+          chunks.push({ candidates: [{ content: { role: 'model', parts: [{ ...part, text: part.text.slice(0, half) }] } }] }, { candidates: [{ content: { role: 'model', parts: [{ ...part, text: part.text.slice(half) }] } }] })
+        } else chunks.push({ candidates: [{ content: { role: 'model', parts: [part] } }] })
+      }
+      if (candidate) chunks.push({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: candidate.finishReason, ...(candidate.finishMessage ? { finishMessage: candidate.finishMessage } : {}) }], usageMetadata: {} })
+      return chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\r\n\r\n`).join('')
+    }
+    const json = (payload, status = 200) => route.fulfill(status === 200 && streamed
+      ? { status, headers: cors, contentType: 'text/event-stream', body: next.cut ? events(payload).slice(0, 300) : events(payload) }
+      : { status, headers: cors, contentType: 'application/json', body: JSON.stringify(payload) }).catch(() => undefined)
     if (next.status) return json({ error: { code: next.status, message: next.message || '', status: next.name || '', ...(next.details ? { details: next.details } : {}) } }, next.status)
-    if (next.block) return json({ promptFeedback: { blockReason: next.block } })
-    if (next.finish) return json({ candidates: [{ content: { parts: [] }, finishReason: next.finish }] })
+    if (next.block) return json({ promptFeedback: { blockReason: next.block, ...(next.said ? { blockReasonMessage: next.said } : {}) } })
+    if (next.finish) return json({ candidates: [{ content: { parts: [] }, finishReason: next.finish, ...(next.said ? { finishMessage: next.said } : {}) }] })
     if (next.text) return json({ candidates: [{ content: { parts: [{ text: next.text }] }, finishReason: 'STOP' }] })
     const parts = call.body?.contents?.[0]?.parts || []
     let picture = { mimeType: 'image/png', data: pictures.answer }
@@ -335,7 +352,7 @@ const image = (call) => config(call).imageConfig || {}
       access: { email: 'me@example.com' },
       settings: { prompt: 'a lighthouse like in @2', systemInstruction: 'Be bold.', aspectRatio: '16:9', imageSize: '2K', thinkingLevel: 'medium', groundWebSearch: true },
     })
-    check('with Vertex AI chosen, Google’s sign-in script is fetched for the settings panel — and nothing is asked of it yet', net.gisLoads === 1 && (await gisState(p)).calls.length === 0, `${net.gisLoads} fetch(es)`)
+    check('with Vertex AI chosen, Google’s sign-in script is fetched for the settings panel — and nothing is asked of it yet', net.gisLoads >= 1 && (await p.evaluate(() => document.querySelectorAll('script[src*="accounts.google.com/gsi/client"]').length)) === 1 && (await gisState(p)).calls.length === 0, `${net.gisLoads} fetch(es)`)
     const before = await stateOf(p)
     check('the panel says “Not signed in”, with a “Sign in with Google” button', before.status === 'signed-out' && /Not signed in/.test(before.text) && (await signInButton(p).count()) === 1, before.text)
     await shot(p, '1-not-signed-in.png')
@@ -492,7 +509,7 @@ const image = (call) => config(call).imageConfig || {}
     await signInButton(p).click()
     await p.waitForSelector('aside [data-vertex-state="needed"]')
     const closed = await stateOf(p)
-    check('a sign-in window that was closed: “Sign-in needed again”, why, and the button', /Sign-in needed again/.test(closed.text) && /closed before it finished/.test(closed.text) && /Sign in with Google/.test(closed.text), closed.text)
+    check('a sign-in window that was closed: “Sign-in needed”, why (and where to look if the window showed an error), and the button', /Sign-in needed/.test(closed.text) && /closed before it finished/.test(closed.text) && /setup guide/.test(closed.text) && /Sign in with Google/.test(closed.text), closed.text)
 
     await setGis(p, { mode: 'denied' })
     await signInButton(p).click()
@@ -524,8 +541,8 @@ const image = (call) => config(call).imageConfig || {}
 
   // ---- 3. A run that outlives its sign-in -------------------------------------------------------
   {
-    // Tokens that last one second past the margin: every request after a pause needs a new one
-    const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { expiresIn: 301 }, settings: { targetCount: 2 } })
+    // Tokens that are handed out for one second only (they are not used in their last minute): every request after a pause needs a new one
+    const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { expiresIn: 61 }, settings: { targetCount: 2 } })
     net.script.push({ wait: 1400, finish: 'IMAGE_SAFETY' }, { wait: 1400 }, { wait: 200 })
     const before = await p.evaluate(() => window.__ended)
     await p.locator('main button', { hasText: 'Generate 2 images' }).click()
@@ -534,6 +551,29 @@ const image = (call) => config(call).imageConfig || {}
     const used = net.vertex.map(bearer)
     check('a token that runs out in the middle of a run is renewed without a click, and the run goes on: three requests, three sign-ins', net.vertex.length === 3 && gis.calls.length === 3 && same(used, gis.granted) && new Set(used).size === 3 && /All 2 images are ready/.test(await barText(p)), `${net.vertex.length} requests with ${new Set(used).size} different tokens · ${short(await barText(p), 80)}`)
     check('the renewals were asked for quietly and no banner came up', gis.calls.every((c) => c.overrides.prompt === '') && (await p.evaluate(() => window.__banners)) === 0, JSON.stringify(gis.calls.map((c) => c.clicked)))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // Tokens in their last minutes (under five left, over one): still used, while a new one is asked for on the side
+    const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { expiresIn: 299 }, settings: { targetCount: 2 } })
+    net.script.push({ wait: 700, finish: 'IMAGE_SAFETY' }, { wait: 700 }, { wait: 200 })
+    const before = await p.evaluate(() => window.__ended)
+    await p.locator('main button', { hasText: 'Generate 2 images' }).click()
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    await sleep(300)
+    const gis = await gisState(p)
+    const used = net.vertex.map(bearer)
+    check('a token in its last minutes is still used while a new one is asked for on the side: no request waits for the renewal', net.vertex.length === 3 && same(used, [gis.granted[0], gis.granted[0], gis.granted[1]]) && gis.calls.length === 3 && (await p.evaluate(() => window.__banners)) === 0 && /All 2 images are ready/.test(await barText(p)), `tokens used: ${used.map((t) => gis.granted.indexOf(t) + 1).join(', ')} · ${gis.calls.length} sign-ins`)
+
+    // … and when that renewal takes a click, the run goes on with the token it has; the panel asks
+    await setGis(p, { mode: 'blocked' })
+    await sleep(400)
+    const sent = net.vertex.length
+    const bar = await run(p)
+    const after = await gisState(p)
+    const state = await stateOf(p)
+    check('… and if the renewal on the side takes a click, the run still goes on with the token it has — the panel says a sign-in is needed, no banner', net.vertex.length === sent + 2 && net.vertex.slice(sent).every((c) => bearer(c) === after.granted[after.granted.length - 1]) && after.calls.length === gis.calls.length + 1 && /All 2 images are ready/.test(bar) && (await p.evaluate(() => window.__banners)) === 0 && state.status === 'needed', `${state.text.slice(0, 60)} · ${short(bar, 60)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -564,7 +604,7 @@ const image = (call) => config(call).imageConfig || {}
     const waitingText = await banner(p).innerText()
     check('a sign-in window the browser would not open: the run does not fail — it waits, and a banner with a button says why', net.vertex.length === 0 && /Sign in with Google to carry on/.test(waitingText) && /paused/.test(waitingText) && /did not open/.test(waitingText) && (await banner(p).locator('button', { hasText: 'Sign in with Google' }).count()) === 1 && (await p.locator('main button', { hasText: /^Stop$/ }).count()) === 1, short(waitingText, 160))
     const needed = await stateOf(p)
-    check('… and the settings panel says “Sign-in needed again”', needed.status === 'needed' && /Sign-in needed again/.test(needed.text), needed.text)
+    check('… and the settings panel says “Sign-in needed” (not “again”: nobody was signed in yet)', needed.status === 'needed' && /Sign-in needed/.test(needed.text) && !/needed again/.test(needed.text), needed.text)
     if (SHOTS) await p.screenshot({ path: path.join(SHOTS, '6-banner-main-page.png') })
     await shot(p, '6b-panel-while-waiting.png')
     const endedBefore = await p.evaluate(() => window.__ended)
@@ -588,7 +628,7 @@ const image = (call) => config(call).imageConfig || {}
     // for about five seconds after a click)
     await panelState(p).locator('button', { hasText: 'Sign out' }).click()
     await p.waitForSelector('aside [data-vertex-state="signed-out"]')
-    await setGis(p, { mode: 'click-only', expiresIn: 301 })
+    await setGis(p, { mode: 'click-only', expiresIn: 61 })
     const sentBefore = net.vertex.length
     const signInsBefore = (await gisState(p)).calls.length
     net.script.push({ wait: 6500, block: 'PROHIBITED_CONTENT' })
@@ -634,6 +674,117 @@ const image = (call) => config(call).imageConfig || {}
     await close(p, context)
   }
 
+  // ---- 4b. A window left open; Stop during a quiet sign-in; the sign-in follows the settings ----
+  {
+    const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { mode: 'hang' } })
+    // "Sign in" clicked in the panel, Google's window left unanswered — then Generate
+    await signInButton(p).click()
+    await sleep(300)
+    await generateButton(p).click()
+    await banner(p).waitFor({ timeout: 8000 })
+    const text = await banner(p).innerText()
+    check('a run started while Google’s window is still open does not wait out of sight: the banner says it is waiting for that window', net.vertex.length === 0 && /Waiting for Google’s sign-in window/.test(text) && (await banner(p).locator('button', { hasText: 'Open it again' }).count()) === 1 && (await gisState(p)).calls.length === 1, short(text, 120))
+    await setGis(p, { mode: 'grant' })
+    const ended = await p.evaluate(() => window.__ended)
+    await banner(p).locator('button').click()
+    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 })
+    check('… and “Open it again” gets it going', /All 1 image are ready/.test(await barText(p)) && net.vertex.length === 1 && (await banner(p).count()) === 0, short(await barText(p), 80))
+
+    // Stop while a sign-in nobody clicked for hangs: the next Generate starts its own, at once
+    await panelState(p).locator('button', { hasText: 'Sign out of Google' }).click()
+    await p.waitForSelector('aside [data-vertex-state="signed-out"]')
+    await setGis(p, { mode: 'hang' })
+    await generateButton(p).click()
+    await sleep(600)
+    const callsHung = (await gisState(p)).calls.length
+    const endedBefore = await p.evaluate(() => window.__ended)
+    await p.locator('main button', { hasText: /^Stop$/ }).click()
+    await p.waitForFunction((before) => window.__ended > before, endedBefore)
+    const idle = await stateOf(p)
+    await setGis(p, { mode: 'click-only' })
+    const sent = net.vertex.length
+    const bar = await run(p)
+    const gis = await gisState(p)
+    check('Stop during a sign-in that never answered gives that sign-in up: the panel is back to “Not signed in”, and the next Generate signs in from its own click, at once', idle.status === 'signed-out' && gis.calls.length === callsHung + 1 && gis.calls[gis.calls.length - 1].clicked === true && net.vertex.length === sent + 1 && /All 1 image are ready/.test(bar), `${idle.text.slice(0, 40)} · ${gis.calls.length - callsHung} new sign-in(s) · ${short(bar, 60)}`)
+
+    // The sign-in belongs to the client ID and to Vertex AI being chosen
+    const tokenNow = gis.granted[gis.granted.length - 1]
+    await p.locator('aside input[aria-label="OAuth client ID"]').fill('999-other.apps.googleusercontent.com')
+    await p.waitForSelector('aside [data-vertex-state="signed-out"]')
+    check('changing the OAuth client ID gives the sign-in back (revoked at Google, forgotten here)', (await gisState(p)).revoked.includes(tokenNow) && (await stateOf(p)).status === 'signed-out', (await stateOf(p)).text.slice(0, 40))
+    await setGis(p, { mode: 'grant' })
+    await run(p)
+    const second = (await gisState(p)).granted.slice(-1)[0]
+    check('… and the next run signs in with the new client', (await gisState(p)).inits.slice(-1)[0].client_id === '999-other.apps.googleusercontent.com' && bearer(net.vertex[net.vertex.length - 1]) === second, (await gisState(p)).inits.slice(-1)[0].client_id)
+    await chip(p, 'Gemini API key').click()
+    for (let i = 0; i < 40 && !(await gisState(p)).revoked.includes(second); i++) await sleep(50)
+    await chip(p, 'Vertex AI \\(Google Cloud\\)').click()
+    await p.waitForSelector('aside [data-vertex-state]')
+    check('switching to “Gemini API key” gives it back too: on switching back the panel says “Not signed in”', (await gisState(p)).revoked.includes(second) && (await stateOf(p)).status === 'signed-out', (await stateOf(p)).text.slice(0, 40))
+
+    // Another tab of the same browser changes the settings: this one follows
+    const other = await context.newPage()
+    await other.goto(ORIGIN + '/')
+    await other.waitForSelector('aside')
+    await other.locator('aside input[aria-label="Google Cloud project ID"]').fill('project-from-the-other-tab')
+    await p.waitForFunction(() => document.querySelector('aside input[aria-label="Google Cloud project ID"]').value === 'project-from-the-other-tab', null, { timeout: 5000 }).catch(() => undefined)
+    const shown = await p.locator('aside input[aria-label="Google Cloud project ID"]').inputValue()
+    await other.close()
+    const sentNow = net.vertex.length
+    await run(p)
+    check('a project ID typed in another tab shows here too, and the next run goes to it', shown === 'project-from-the-other-tab' && net.vertex[sentNow]?.url.includes('/projects/project-from-the-other-tab/'), `${shown} · ${net.vertex[sentNow]?.url.split('/locations/')[0].split('/projects/')[1]}`)
+
+    // What is typed in the two boxes
+    await p.locator('aside input[aria-label="Google Cloud project ID"]').fill('My Project')
+    await p.locator('aside input[aria-label="OAuth client ID"]').fill('GOCSPX-abcdefghijklmnop')
+    const hints = await p.locator('aside [data-vertex-hint]').allInnerTexts()
+    await p.locator('aside input[aria-label="Google Cloud project ID"]').fill(PROJECT)
+    await p.locator('aside input[aria-label="OAuth client ID"]').fill(CLIENT)
+    check('a project name typed for the ID, or a client secret for the client ID, gets a line saying so — gone again once they look right', hints.length === 2 && /does not look like a project ID/.test(hints[0]) && /ends in \.apps\.googleusercontent\.com/.test(hints[1]) && (await p.locator('aside [data-vertex-hint]').count()) === 0, hints.map((h) => h.slice(0, 40)).join(' | '))
+
+    // The guide
+    await p.locator('aside [data-vertex-guide] summary').click()
+    const guide = await p.locator('aside [data-vertex-guide]').innerText()
+    check('the guide gives the names that do not change (the service, the role), says the client belongs in the same project, and lists what Google’s window may show as an error', /aiplatform\.googleapis\.com/.test(guide) && /roles\/aiplatform\.user/.test(guide) && /In the same project/.test(guide) && /origin_mismatch/.test(guide) && /invalid_client/.test(guide) && /access_denied/.test(guide) && /Internal/.test(guide) && /every seven days/.test(guide) && /consent screen first/.test(guide) && /hasn’t verified this app/.test(guide) && (await p.locator('aside [data-vertex-guide] a[href="https://console.cloud.google.com/apis/enableflow?apiid=aiplatform.googleapis.com"]').count()) === 1, short(guide, 100))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+
+  // ---- 4c. A first sign-in that takes its time; a request that is no longer needed -------------
+  {
+    // Generate pressed, never signed in, Google's window answered only after 23 s (a first consent takes that long)
+    const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { delay: 23000 } })
+    const ended = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await sleep(21500)
+    const text = await banner(p).innerText().catch(() => '(no banner)')
+    const state = await stateOf(p)
+    check('a first sign-in still unanswered after 20 seconds is not called a failure: the banner keeps saying it is waiting for Google’s window, the panel that the sign-in is under way', /Waiting for Google’s sign-in window/.test(text) && !/did not finish|needed/.test(text) && state.status === 'signing-in' && /has not answered yet/.test(state.text) && net.vertex.length === 0, `${short(text, 70)} · ${state.text.slice(0, 50)}`)
+    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 })
+    const gis = await gisState(p)
+    check('… and when the window answers, the run carries on by itself: one sign-in, one request, the picture', gis.calls.length === 1 && net.vertex.length === 1 && /All 1 image are ready/.test(await barText(p)) && (await banner(p).count()) === 0 && (await stateOf(p)).status === 'signed-in', short(await barText(p), 80))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // Two requests at a time, one picture wanted. The sign-in is in its last minute after the first requests, and the
+    // browser holds the renewal back: the request that would be sent next waits — until the other one brings the picture
+    const { p, net, errors, context } = await open(browser, helper, pictures, { access: { lanes: 2 }, gis: { expiresIn: 61 } })
+    net.script.push({ wait: 1200, finish: 'IMAGE_SAFETY' }, { wait: 5000 })
+    const ended = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    for (let i = 0; i < 100 && net.vertex.length < 2; i++) await sleep(50)
+    await setGis(p, { mode: 'blocked' })
+    await banner(p).waitFor({ timeout: 8000 }).catch(() => undefined)
+    const waiting = (await banner(p).count()) === 1
+    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 }).catch(() => undefined)
+    const bar = await barText(p)
+    await sleep(300)
+    check('with several requests at a time, one that is only waiting for the sign-in gives up when the others bring the last picture: the run ends by itself, the banner goes, no extra request is sent', waiting && /All 1 image are ready/.test(bar) && /1 of 1 ready/.test(bar) && /2 tries/.test(bar) && net.vertex.length === 2 && (await banner(p).count()) === 0, `${net.vertex.length} requests · ${short(bar, 80)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+
   // ---- 5. What the API may answer --------------------------------------------------------------
   {
     const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { systemInstruction: 'Be bold.' } })
@@ -650,15 +801,34 @@ const image = (call) => config(call).imageConfig || {}
 
     const refusal = async (answer) => { sent = net.vertex.length; net.script.push(answer); const text = await run(p); return { text, requests: net.vertex.length - sent } }
     const disabled = await refusal({ status: 403, name: 'PERMISSION_DENIED', message: `Vertex AI API has not been used in project ${PROJECT} before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/aiplatform.googleapis.com/overview?project=${PROJECT} then retry.`, details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'SERVICE_DISABLED', domain: 'googleapis.com' }] })
-    check('403, the API is not enabled: said as that, with the project and what to do — not as a wrong API key', disabled.requests === 1 && /Vertex AI API is not enabled in the project “proj-42”/.test(disabled.text) && /Enable “Vertex AI API”/.test(disabled.text) && !/API key|Key 1/.test(disabled.text), short(disabled.text, 220))
+    check('403, the API is not enabled: said as that, with the project, the service’s fixed name, what to do and Google’s own words — not as a wrong API key', disabled.requests === 1 && /Vertex AI API \(aiplatform\.googleapis\.com\) is not enabled — in the project “proj-42”, or in the project the OAuth client ID was created in/.test(disabled.text) && /Enable it there/.test(disabled.text) && /Google said: Vertex AI API has not been used in project proj-42/.test(disabled.text) && !/API key|Key 1/.test(disabled.text), short(disabled.text, 420))
     const role = await refusal({ status: 403, name: 'PERMISSION_DENIED', message: `Permission 'aiplatform.endpoints.predict' denied on resource '//aiplatform.googleapis.com/projects/${PROJECT}/locations/global/publishers/google/models/${NB3}' (or it may not exist).`, details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'IAM_PERMISSION_DENIED' }] })
-    check('403, the role is missing: said as that, with the role to give', role.requests === 1 && /may not use Vertex AI in the project “proj-42”/.test(role.text) && /Vertex AI User/.test(role.text) && /Google said: Permission/.test(role.text) && !/API key|Key 1/.test(role.text), short(role.text, 220))
+    check('403, the role is missing: said as that, with the role to give', role.requests === 1 && /may not use Vertex AI in the project “proj-42”/.test(role.text) && /roles\/aiplatform\.user \(shown as “Agent Platform User”, formerly “Vertex AI User”/.test(role.text) && /Google said: Permission/.test(role.text) && !/API key|Key 1/.test(role.text), short(role.text, 220))
     const missing = await refusal({ status: 404, name: 'NOT_FOUND', message: `Publisher Model \`projects/${PROJECT}/locations/global/publishers/google/models/${NB3}\` was not found or your project does not have access to it.` })
     check('404: the model or the project was not found, with what to check', missing.requests === 1 && /did not find the model “gemini-nano-banana-3” in the project “proj-42”/.test(missing.text) && /check the Project ID/.test(missing.text) && !/your key/.test(missing.text), short(missing.text, 220))
     const person = await refusal({ status: 400, name: 'INVALID_ARGUMENT', message: 'Invalid value at \'generation_config.image_config.person_generation\': ALLOW_ALL is not available for this project.' })
     check('400 naming the people field: the message says which setting to change', person.requests === 1 && /did not accept the “People” setting/.test(person.text) && /Picture → People/.test(person.text) && /Google said: Invalid value/.test(person.text), short(person.text, 220))
-    const prominent = await refusal({ status: 400, name: 'INVALID_ARGUMENT', message: 'imageConfig.prominentPeople: ALLOW_PROMINENT_PEOPLE is not supported for this model.' })
-    check('400 naming the prominent-people field: likewise', prominent.requests === 1 && /did not accept the “Prominent people” setting/.test(prominent.text) && /Picture → Prominent people/.test(prominent.text), short(prominent.text, 220))
+    // A field the request can do without: sent again without it, and not sent to that model again
+    sent = net.vertex.length
+    net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'imageConfig.prominentPeople: ALLOW_PROMINENT_PEOPLE is not supported for this model.' })
+    bar = await run(p)
+    check('400 naming “prominent people” while they are allowed: sent once more without the field (which means allowed as well) — the picture comes, in one try', net.vertex.length === sent + 2 && image(net.vertex[sent]).prominentPeople === 'ALLOW_PROMINENT_PEOPLE' && !('prominentPeople' in image(net.vertex[sent + 1])) && same({ ...image(net.vertex[sent]), prominentPeople: undefined }, { ...image(net.vertex[sent + 1]), prominentPeople: undefined }) && same(net.vertex[sent].body.contents, net.vertex[sent + 1].body.contents) && /All 1 image are ready/.test(bar) && /1 try\b/.test(bar), short(bar, 80))
+    sent = net.vertex.length
+    bar = await run(p)
+    check('… and the model is not sent the field again while the page is open', net.vertex.length === sent + 1 && !('prominentPeople' in image(net.vertex[sent])) && image(net.vertex[sent]).personGeneration === 'ALLOW_ALL', JSON.stringify(image(net.vertex[sent])))
+    await chip(p, 'Blocked').click()
+    const blocked = await refusal({ status: 400, name: 'INVALID_ARGUMENT', message: 'imageConfig.prominentPeople: BLOCK_PROMINENT_PEOPLE is not supported for this model.' })
+    check('“Blocked” is still sent to it (leaving it out would allow them) — and a 400 over it ends the run, saying only “Allowed” works with the model', blocked.requests === 1 && image(net.vertex[net.vertex.length - 1]).prominentPeople === 'BLOCK_PROMINENT_PEOPLE' && /did not accept “Prominent people: Blocked” for this model/.test(blocked.text) && /Picture → Prominent people/.test(blocked.text), short(blocked.text, 220))
+    await chip(p, 'Allowed').click()
+    sent = net.vertex.length
+    net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'Invalid JSON payload received. Unknown name "imageOutputOptions" at \'generation_config.image_config\': Cannot find field.' })
+    bar = await run(p)
+    check('400 naming the request for a PNG: sent once more without it, and the picture comes', net.vertex.length === sent + 2 && 'imageOutputOptions' in image(net.vertex[sent]) && !('imageOutputOptions' in image(net.vertex[sent + 1])) && !('prominentPeople' in image(net.vertex[sent + 1])) && /All 1 image are ready/.test(bar), short(bar, 80))
+    sent = net.vertex.length
+    await run(p)
+    check('… and from then on neither field goes to that model', net.vertex.length === sent + 1 && same(Object.keys(image(net.vertex[sent])).sort(), ['personGeneration'].concat(image(net.vertex[sent]).aspectRatio ? ['aspectRatio'] : []).concat(image(net.vertex[sent]).imageSize ? ['imageSize'] : []).sort()), JSON.stringify(image(net.vertex[sent])))
+    const quoted = await refusal({ status: 400, name: 'INVALID_ARGUMENT', message: 'Invalid JSON payload received. Unknown name "fooBar" at \'generation_config\': Cannot find field.' })
+    check('a 400 whose text has quotation marks in it is shown whole, not cut at the first one', quoted.requests === 1 && /Request rejected \(400\)\. Invalid JSON payload received\. Unknown name "fooBar" at 'generation_config': Cannot find field\./.test(quoted.text), short(quoted.text, 200))
     const other = await refusal({ status: 400, name: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' })
     check('any other 400 reads as before', other.requests === 1 && /Request rejected \(400\)\. Request contains an invalid argument\./.test(other.text) && !/Key 1/.test(other.text), short(other.text, 120))
 
@@ -680,6 +850,57 @@ const image = (call) => config(call).imageConfig || {}
     check('a 429 is waited out and tried again', net.vertex.length === sent + 2 && /All 1 image are ready/.test(bar) && /1 try\b/.test(bar), short(bar, 80))
     gis = await gisState(p)
     check('all of that with the sign-ins the two 401 cases called for, and no more', gis.calls.length === 4, `${gis.calls.length} sign-ins`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+
+  // ---- 5b. Google's own words about a refusal; 4K as a stream ---------------------------------
+  {
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { attemptsCap: 2 } })
+    let sent = 0, bar = ''
+    // Google's own words about a refusal
+    sent = net.vertex.length
+    net.script.push({ finish: 'IMAGE_SAFETY', said: 'Unable to show the generated image. Support codes: 17301594' }, { finish: 'IMAGE_SAFETY', said: 'Unable to show the generated image. Support codes: 17301594' })
+    bar = await run(p)
+    check('a picture Google’s filter for children turned down: when the tries run out the bar says which filter it was, and where the settings for it are', net.vertex.length === sent + 2 && /Hit the try limit with 0 of 1 — the last try turned down by Google’s people filter \(children are not allowed for this request or project\)/.test(bar) && /See “People” and “Prominent people” in the settings panel \(Picture\)/.test(bar) && /Google’s approval for the project/.test(bar), short(bar, 320))
+    const title = await p.evaluate(() => [...document.querySelectorAll('main [title]')].map((el) => el.title).find((t) => /Support codes/.test(t)) || '')
+    check('… with Google’s own words, support code included, behind it (as the tooltip)', /Generation blocked: IMAGE_SAFETY — Google’s people filter: children are not allowed for this request or project\. Google said: Unable to show the generated image\. Support codes: 17301594/.test(title), short(title, 220))
+    net.script.push({ block: 'PROHIBITED_CONTENT', said: 'The prompt could not be submitted. Support codes: 29310472' }, { finish: 'IMAGE_SAFETY', said: 'Support codes: 64151117' })
+    bar = await run(p)
+    check('the filters for prominent people are named likewise (here: a blocked prompt, then a blocked picture)', /the last try turned down by Google’s people filter \(a prominent person or a child was recognised\)/.test(bar), short(bar, 200))
+    net.script.push({ finish: 'IMAGE_SAFETY', said: 'Unable to show the generated image. Support codes: 56562880' }, { finish: 'IMAGE_SAFETY' })
+    bar = await run(p)
+    check('any other refusal reads as before, with the usual advice', /Hit the try limit with 0 of 1 — the last try turned down by the safety filter\. Raise “Max attempts” or soften the prompt/.test(bar) && !/People/.test(bar), short(bar, 200))
+
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { imageSize: '4K' } })
+    let sent = 0, bar = ''
+    // 4K: asked for as a stream
+    sent = net.vertex.length
+    let before = await pictureCount(p)
+    net.script.push({ thoughts: true })
+    bar = await run(p)
+    const big = net.vertex[sent]
+    check('a 4K picture is asked for as a stream (Google’s advice for large pictures), with the same body', net.vertex.length === sent + 1 && big.url === url(NB3).replace(':generateContent', ':streamGenerateContent?alt=sse') && image(big).imageSize === '4K' && same(image(big).imageOutputOptions, { mimeType: 'image/png' }) && bearer(big).startsWith('ya29.'), big.url.split('/models/')[1] + ' ' + JSON.stringify(image(big)))
+    check('… and the picture is read out of the stream — one picture, the model’s thinking left aside', /All 1 image are ready/.test(bar) && (await pictureCount(p)) === before + 1, short(bar, 80))
+    const kept = await p.evaluate(async () => { const img = [...document.querySelectorAll('main img[alt^="Generated"]')][0]; const b = await createImageBitmap(await (await fetch(img.src)).blob()); return [b.width, b.height] })
+    check('… whole', same(kept, [640, 640]), kept.join('x'))
+    sent = net.vertex.length
+    net.script.push({ finish: 'IMAGE_SAFETY', said: 'Support codes: 15236754' }, { text: 'I can’t generate that image.' }, { cut: true })
+    bar = await run(p)
+    check('refusals in a stream are read as such, and a stream that breaks off is one more failed try: the next answer is the picture', net.vertex.length === sent + 4 && /All 1 image are ready/.test(bar) && /4 tries/.test(bar), short(bar, 80))
+    sent = net.vertex.length
+    net.script.push(...Array.from({ length: 7 }, () => ({ status: 503, name: 'UNAVAILABLE', message: 'The service is currently unavailable.' })))
+    await p.clock.install().catch(() => undefined)
+    const ending = run(p)
+    for (let i = 0; i < 80 && net.vertex.length < sent + 7; i++) { await p.clock.runFor(61000).catch(() => undefined); await sleep(60) }
+    await p.clock.runFor(61000).catch(() => undefined)
+    await p.clock.resume().catch(() => undefined)
+    bar = await ending
+    check('a 4K run that gives up on 503s says what that may be, and what to do', net.vertex.length === sent + 7 && /Giving up after repeated errors \(Server error \(503\) — Google may not have had the 4K picture ready in time: try again, or 2K\)/.test(bar), short(bar, 200))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }

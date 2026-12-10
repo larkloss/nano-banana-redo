@@ -4,7 +4,7 @@ import { studioReferenceSlots } from '../../hooks/useEditStudio'
 import type { EditRequest, EditSession, EditTurn, EditVersion } from '../../hooks/useEditStudio'
 import { MODELS, PROVIDER_LABELS, PROVIDER_ORDER, THINKING_LABELS, getModel } from '../../lib/models'
 import { downloadImage, saveFormat, sourceLabel } from '../../lib/imageUtils'
-import { friendlyReason } from '../../lib/friendly'
+import { friendlyReason, isPeopleFilter } from '../../lib/friendly'
 import { MAX_MARKS, markColor, summarizeEdit, type EditMark } from '../../lib/annotate'
 import { mentionedNumbers } from '../../lib/mentions'
 import type { Touch } from '../../lib/localEdit'
@@ -1306,7 +1306,11 @@ function statusText(turn: EditTurn, got: number, refusals: number): string {
     case 'cap-reached':
       return `Gave up after ${tries}${got > 0 ? ` with ${got}/${turn.candidates}` : ''} — last one ${
         friendlyReason(turn.lastFailure) ?? 'failed'
-      }. Try rewording the edit, or raise Max attempts.`
+      }. ${
+        isPeopleFilter(turn.lastFailure)
+          ? 'See “People” and “Prominent people” in the settings panel (Picture).'
+          : 'Try rewording the edit, or raise Max attempts.'
+      }`
     case 'stopped':
       return got > 0 ? `Stopped — kept ${got} result${got === 1 ? '' : 's'}.` : 'Stopped.'
     case 'error':
@@ -1393,6 +1397,12 @@ function paintNotes(results: EditVersion[]): string[] {
     notes.push(
       'This picture has see-through parts. The model only edits pictures without any, so it was shown this one on ' +
         'white — and the painted part of the result is solid. Everything else is as see-through as it was.',
+    )
+  }
+  if (painted.some((v) => v.paint!.info.jpeg)) {
+    notes.push(
+      'The model’s answer came as a JPEG, not the lossless picture that was asked for — the painted part carries ' +
+        'its compression. Everything else is untouched.',
     )
   }
   if (painted.every((v) => v.paint!.info.insideChange < 1)) {

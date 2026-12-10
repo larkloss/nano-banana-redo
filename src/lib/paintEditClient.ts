@@ -336,7 +336,9 @@ export function makePaintCaller(
       return parsed.images.length > 0 ? { ...parsed, images: [await mockAnswer(send)] } : parsed
     }
     // Through Vertex AI: signed with the Google sign-in, always for a PNG
-    if (request.vertex) return vertexGenerate(request.modelId, await body(send, true), signal)
+    if (request.vertex) {
+      return vertexGenerate(request.modelId, await body(send, true), signal, { enough: params.enough })
+    }
     const png = askForPng
     try {
       return await post(params.apiKey, request.modelId, await body(send, png), signal)

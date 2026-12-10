@@ -60,6 +60,22 @@ export function setGoogleAccess(patch: Partial<GoogleAccess>): void {
   listeners.forEach((listener) => listener())
 }
 
+// Told whenever the access changes — here, or in another tab of this browser
+export function onGoogleAccessChange(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+// Another tab changed it: this one shows and uses the same from then on
+// (and can't write its own, older copy back over it)
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== ACCESS_KEY && event.key !== null) return
+    current = load()
+    listeners.forEach((listener) => listener())
+  })
+}
+
 export function useGoogleAccess(): GoogleAccess {
   return useSyncExternalStore((listener) => {
     listeners.add(listener)

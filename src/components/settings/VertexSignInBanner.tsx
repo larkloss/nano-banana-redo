@@ -1,8 +1,9 @@
 import { signIn, useSignIn } from '../../lib/vertexAuth'
 
-// Shown while a Vertex AI run is held up because Google's sign-in takes a
-// click (the hour ran out and the browser would not open the sign-in window
-// by itself, or the window was closed). Sits above everything, the edit
+// Shown while a Vertex AI run is held up by Google's sign-in: because it
+// takes a click (the hour ran out and the browser would not open the sign-in
+// window by itself, or the window was closed), or because its window has
+// been open for more than a moment. Sits above everything, the edit
 // studio included, so the run is never stuck out of sight. One click signs
 // in again and the run carries on by itself.
 export function VertexSignInBanner() {
@@ -21,7 +22,7 @@ export function VertexSignInBanner() {
         </strong>{' '}
         {opening
           ? 'The run carries on by itself once you have signed in there.'
-          : `The run is paused until then — nothing is lost, and Stop still ends it. ${state.message ?? ''}`}
+          : `The run is paused until then — nothing is lost. ${state.message ?? ''}`}
       </span>
       <button
         type="button"
