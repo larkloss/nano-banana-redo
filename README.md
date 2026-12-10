@@ -41,8 +41,7 @@ npm run dev
 ## Features
 
 - **Models**: Nano Banana 3 (`gemini-nano-banana-3`, the default), Nano Banana 2.1
-  (`gemini-nano-banana-2.1`), Nano Banana 2 (`gemini-3.1-flash-image`), Nano Banana Pro
-  (`gemini-3-pro-image-preview`), Nano Banana (`gemini-2.5-flash-image`)
+  (`gemini-nano-banana-2.1`), Nano Banana Pro (`gemini-3-pro-image-preview`)
 - **System instructions**: optional AI Studio-style instruction box below the model
   selector, sent as `systemInstruction` with every attempt (auto-falls back to prepending
   it to the prompt if a model rejects the field)
@@ -61,6 +60,9 @@ npm run dev
   going. Note: Gemini rate limits are per Google Cloud *project*, so the two keys must come
   from different projects to actually double throughput
 - **Gallery**: lightbox view, per-image download, download-all as zip
+- **Paint area** (edit studio, Nano Banana 3): brush over what should change and say what to
+  do there; only the painted area is taken from the model's answer, the rest of the picture
+  stays the original, pixel for pixel
 - **Zoom**: the large view and the edit studio's stage have − / + / Fit / 100% buttons;
   Ctrl/⌘ + wheel or a pinch zooms about the pointer, a drag pans. Zoom is display only
 - **Light on memory**: while the tab is open, pictures are kept in the browser's own storage

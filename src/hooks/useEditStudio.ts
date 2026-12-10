@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import type { GeneratedImage, ReferenceImage, RunStatus, Settings } from '../types'
-import { useRetryRun } from './useRetryRun'
+import { useRetryRun, type FinishedRun } from './useRetryRun'
 import { imageToReference } from '../lib/imageUtils'
-import { getModel } from '../lib/models'
+import { getModel, imageSizeForPixels } from '../lib/models'
 import { loadApiKeys } from '../lib/storage'
 import { isMockMode } from '../lib/mockGemini'
 import { MAX_XAI_SOURCES } from '../lib/xai'
@@ -14,6 +14,9 @@ import { createLocalEditor, makeLocalEditCaller, type Framing, type LocalEditor 
 import { processImagePart, thumbnailUrl } from '../lib/imageUtils'
 import { heldByImage, type Held } from '../lib/release'
 import { cropFromFrame, frameForModel, frameTo, learnShape, marksInFrame, type Frame } from '../lib/frame'
+import type { PaintStroke } from '../lib/paint'
+import type { PaintEditInfo } from '../lib/paintEdit'
+import { createPaintEditor, makePaintCaller } from '../lib/paintEditClient'
 
 // One picture's edit history. Version 0 is the picture the chain started
 // from; every successful edit adds a version, and any version can be the
@@ -38,6 +41,12 @@ export interface EditVersion {
     areaUrl: string
     info: LocalEditInfo
     options: LocalEditOptions
+  }
+  // For painted edits: a tint of the area that was painted (the only part
+  // taken from the model), and what is known about how the answer went in
+  paint?: {
+    areaUrl: string
+    info: PaintEditInfo
   }
 }
 
@@ -71,6 +80,8 @@ export interface EditTurn {
   findObject: boolean
   locatorModel: string
   found?: FoundObjects
+  // A painted edit: only this area of the picture may change (no arrows then)
+  paint?: PaintStroke[]
   candidates: number
   modelId: string
   status: TurnStatus
@@ -97,6 +108,8 @@ export interface EditRequest {
   localOnly: boolean
   findObject: boolean
   locatorModel: string
+  // The area painted on the picture, for a painted edit (arrows are not sent)
+  paint?: PaintStroke[]
   modelId: string
 }
 
@@ -205,10 +218,107 @@ export function useEditStudio({ settings, references, onResult }: Options) {
       patchSession(sessionId, (s) => ({ ...s, turns: [...s.turns.filter((t) => t.id !== turn.id), turn] }))
       setRunningTurn({ sessionId, turnId: turn.id })
       const local = turn.localOnly && turn.marks.length > 0
-      let job: LocalEditor | null = null
+      let job: { release(): void } | null = null
+      // A result joins the chain as its next version. `extra`: what a
+      // composited result carries beyond the picture. Such a result is held
+      // as a lossless PNG so further edits don't wear it down, and
+      // downloaded in the format the user asked for.
+      let firstResult = true
+      let delivered = 0
+      const deliver = (image: GeneratedImage, extra: Pick<EditVersion, 'local' | 'paint'> | null) => {
+        // Numbered outside the state updater so StrictMode's double call
+        // can't skip a number or add the picture to the gallery twice
+        const number = versionCounters.current[sessionId] ?? 1
+        versionCounters.current[sessionId] = number + 1
+        const tagged: GeneratedImage = {
+          ...image,
+          edit: { sessionId, version: number, prompt: summarizeEdit(turn.prompt, turn.marks) },
+          ...(extra && settings.format !== image.format ? { saveAs: settings.format } : {}),
+        }
+        const version: EditVersion = { id: crypto.randomUUID(), number, image: tagged, turnId: turn.id, ...extra }
+        // The first result becomes the new base so the next edit chains on it
+        delivered += 1
+        const select = firstResult
+        firstResult = false
+        onResult(tagged)
+        patchSession(sessionId, (s) => ({
+          ...s,
+          versions: [...s.versions, version],
+          turns: s.turns.map((t) =>
+            t.id === turn.id ? { ...t, resultVersionIds: [...t.resultVersionIds, version.id] } : t,
+          ),
+          selectedVersionId: select ? version.id : s.selectedVersionId,
+        }))
+      }
+      // How a run ended, for the thread
+      const report = (finished: FinishedRun | null) => {
+        if (!finished) {
+          finishTurn({ status: 'error', errorMessage: 'Another edit was already running.' })
+          return
+        }
+        finishTurn({
+          status: finished.result,
+          attempts: finished.attempts,
+          lastFailure: finished.lastFailure,
+          errorMessage: finished.errorMessage ?? null,
+          // An answer that could not be decoded still counts as collected in
+          // the engine; with nothing to show, report it rather than "done"
+          ...(finished.result === 'complete' && delivered === 0
+            ? { status: 'error' as const, errorMessage: 'The model answered, but the picture could not be decoded.' }
+            : {}),
+        })
+      }
       try {
-        if (local) job = await createLocalEditor(source.image.blob, turn.marks)
-        const localJob = job
+        if (turn.paint) {
+          // A painted edit: the picture (or the part of it around the paint)
+          // and a mask of the painted area go to the model, and each answer
+          // is pasted into the original inside the paint only
+          if (!model.supportsMaskEdit) throw new Error(`${model.label} can’t make painted edits — pick Nano Banana 3.`)
+          const editor = await createPaintEditor(source.image.blob, turn.paint)
+          job = editor
+          const guideUrl = URL.createObjectURL(editor.prepared.guide)
+          patchSession(sessionId, (s) => ({
+            ...s,
+            turns: s.turns.map((t) => (t.id === turn.id ? { ...t, guideUrl } : t)),
+          }))
+          if (cancelledRef.current) throw new StoppedBeforeStart()
+          setPreparing(false)
+          const finished = await run.start(
+            keys,
+            // (the composite is a PNG, and is kept as the bytes it is)
+            { ...settings, modelId: turn.modelId, prompt: turn.prompt, targetCount: turn.candidates, format: 'png' },
+            [],
+            (image, part) => {
+              const info = editor.extras.get(part)
+              deliver(image, info ? { paint: { areaUrl: URL.createObjectURL(editor.prepared.tint), info } } : null)
+            },
+            {
+              wrapCaller: (caller) =>
+                makePaintCaller(
+                  caller,
+                  editor,
+                  { modelId: turn.modelId, instruction: turn.prompt, thinkingLevel: settings.thinkingLevel },
+                  isMockMode(),
+                ),
+            },
+          )
+          if (finished && editor.problem && delivered === 0) {
+            // (the model won't keep to the shape it is sent: said as it is,
+            // not as a key that failed)
+            finishTurn({
+              status: 'error',
+              attempts: finished.attempts,
+              lastFailure: finished.lastFailure,
+              errorMessage: editor.problem,
+            })
+            return
+          }
+          report(finished)
+          return
+        }
+        let localEditor: LocalEditor | null = null
+        if (local) job = localEditor = await createLocalEditor(source.image.blob, turn.marks)
+        const localJob = localEditor
         if (localJob && turn.findObject) {
           // (stopped while the picture was being read: nothing is sent)
           if (cancelledRef.current) throw new StoppedBeforeStart()
@@ -277,8 +387,6 @@ export function useEditStudio({ settings, references, onResult }: Options) {
             }
           : undefined
 
-        let firstResult = true
-        let delivered = 0
         const prepare = async () => {
           const request = await requestFor(framing?.frame ?? null)
           // The bubble shows the arrows on the user's own picture, not on a frame
@@ -304,47 +412,19 @@ export function useEditStudio({ settings, references, onResult }: Options) {
           request.references,
           (image, part) => {
             const extra = localJob?.extras.get(part)
-            const wholeBlob = extra?.whole ?? null
-            // Numbered outside the state updater so StrictMode's double call
-            // can't skip a number or add the picture to the gallery twice
-            const number = versionCounters.current[sessionId] ?? 1
-            versionCounters.current[sessionId] = number + 1
-            const tagged: GeneratedImage = {
-              ...image,
-              edit: { sessionId, version: number, prompt: summarizeEdit(turn.prompt, turn.marks) },
-              // held as a lossless PNG so further edits don't wear it down;
-              // downloaded in the format the user asked for
-              ...(extra && settings.format !== image.format ? { saveAs: settings.format } : {}),
-            }
-            const version: EditVersion = {
-              id: crypto.randomUUID(),
-              number,
-              image: tagged,
-              turnId: turn.id,
-              ...(extra && wholeBlob
+            deliver(
+              image,
+              extra
                 ? {
                     local: {
-                      whole: { blob: wholeBlob, objectUrl: URL.createObjectURL(wholeBlob) },
+                      whole: { blob: extra.whole, objectUrl: URL.createObjectURL(extra.whole) },
                       areaUrl: URL.createObjectURL(extra.mask),
                       info: extra.info,
                       options: localJob?.options ?? {},
                     },
                   }
-                : {}),
-            }
-            // The first result becomes the new base so the next edit chains on it
-            delivered += 1
-            const select = firstResult
-            firstResult = false
-            onResult(tagged)
-            patchSession(sessionId, (s) => ({
-              ...s,
-              versions: [...s.versions, version],
-              turns: s.turns.map((t) =>
-                t.id === turn.id ? { ...t, resultVersionIds: [...t.resultVersionIds, version.id] } : t,
-              ),
-              selectedVersionId: select ? version.id : s.selectedVersionId,
-            }))
+                : null,
+            )
           },
           {
             singleSourcePrompt: request.singleSourcePrompt,
@@ -352,11 +432,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
           },
         )
 
-        if (!finished) {
-          finishTurn({ status: 'error', errorMessage: 'Another edit was already running.' })
-          return
-        }
-        if (localJob?.problem && delivered === 0) {
+        if (finished && localJob?.problem && delivered === 0) {
           finishTurn({
             status: 'error',
             attempts: finished.attempts,
@@ -367,17 +443,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
           })
           return
         }
-        finishTurn({
-          status: finished.result,
-          attempts: finished.attempts,
-          lastFailure: finished.lastFailure,
-          errorMessage: finished.errorMessage ?? null,
-          // An answer that could not be decoded still counts as collected in
-          // the engine; with nothing to show, report it rather than "done"
-          ...(finished.result === 'complete' && delivered === 0
-            ? { status: 'error' as const, errorMessage: 'The model answered, but the picture could not be decoded.' }
-            : {}),
-        })
+        report(finished)
       } catch (err) {
         if (err instanceof StoppedBeforeStart) finishTurn({ status: 'stopped' })
         // e.g. the source picture could not be read back for upload
@@ -395,7 +461,12 @@ export function useEditStudio({ settings, references, onResult }: Options) {
   const submit = useCallback(
     (sessionId: string, request: EditRequest) => {
       const session = sessions[sessionId]
-      const marks = request.marks.map((m) => ({ ...m, text: m.text.trim() }))
+      // A painted edit goes by the painted area and one instruction; arrows
+      // and reference photos are not part of it. It is never sent to a model
+      // that can't keep to a mask — that would be a different kind of edit.
+      const paint = request.paint && request.paint.length > 0 ? request.paint : undefined
+      if (paint && (!request.prompt.trim() || !getModel(request.modelId).supportsMaskEdit)) return
+      const marks = paint ? [] : request.marks.map((m) => ({ ...m, text: m.text.trim() }))
       if (!session || busy || marks.some((m) => !m.text)) return
       if (!request.prompt.trim() && marks.length === 0) return
       void runTurn(sessionId, {
@@ -404,10 +475,11 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         marks,
         guideUrl: null,
         sourceVersionId: session.selectedVersionId,
-        withReferences: request.withReferences,
-        localOnly: request.localOnly,
+        withReferences: request.withReferences && !paint,
+        localOnly: request.localOnly && !paint,
         findObject: request.findObject && request.localOnly && marks.length > 0,
         locatorModel: request.locatorModel,
+        ...(paint ? { paint } : {}),
         candidates: request.candidates,
         modelId: request.modelId,
         status: 'running',
@@ -644,6 +716,7 @@ function heldBySession(session: EditSession): Held {
       held.urls.push(version.local.whole.objectUrl, version.local.areaUrl)
       held.blobs.push(version.local.whole.blob)
     }
+    if (version.paint) held.urls.push(version.paint.areaUrl)
   }
   for (const turn of session.turns) {
     if (turn.guideUrl) held.urls.push(turn.guideUrl)
@@ -702,10 +775,9 @@ class StoppedBeforeStart extends Error {
 // each provider's terms. The composite is always a lossless PNG: a JPEG
 // would re-encode every pixel the edit was meant to leave alone.
 function localSettings(image: { width: number; height: number }): Partial<Settings> {
-  // By area, not by the longer side: a long thin picture is no bigger
   const megapixels = (image.width * image.height) / 1e6
   return {
-    imageSize: megapixels > 5.5 ? '4K' : megapixels > 1.6 ? '2K' : '1K',
+    imageSize: imageSizeForPixels(image.width, image.height),
     xaiResolution: megapixels > 1.6 ? '2k' : '1k',
     matchSize: { width: image.width, height: image.height },
     format: 'png',

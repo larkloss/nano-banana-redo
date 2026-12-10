@@ -57,11 +57,11 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
   if (settings.aspectRatio !== 'auto') imageConfig.aspectRatio = settings.aspectRatio
   if (model.supportsImageSize) imageConfig.imageSize = settings.imageSize
 
-  // Nano Banana 3, 2.1 and 2 accept a thinking level for image generation
-  // (3 and 2.1 would think at "medium" left alone). On Nano Banana 3 it is
-  // the user's choice; elsewhere it is hard-wired to HIGH for best prompt
-  // adherence. Sending it to models that don't support it (Pro, 2.5) would
-  // error, so it's gated.
+  // Nano Banana 3 and 2.1 accept a thinking level for image generation
+  // (both would think at "medium" left alone). On Nano Banana 3 it is the
+  // user's choice; on 2.1 it is hard-wired to HIGH for best prompt adherence.
+  // Sending it to a model that doesn't support it (Pro) would error, so it's
+  // gated.
   const thinkingConfig = !model.supportsThinking
     ? null
     : { thinkingLevel: model.thinkingLevels ? THINKING[settings.thinkingLevel] : ThinkingLevel.HIGH }

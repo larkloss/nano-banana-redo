@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { MAX_MARKS, arrowTail, markColor, type EditMark } from '../../lib/annotate'
+import { PAINT_TINT, type PaintStroke } from '../../lib/paint'
 import { useZoom } from '../common/useZoom'
 import { ZoomButtons, ZoomPane } from '../common/ZoomPane'
 import type { Area, Touch } from '../../lib/localEdit'
@@ -13,6 +14,16 @@ export interface TouchUp {
   size: number
   take: boolean
   onAdd: (x: number, y: number) => void
+}
+
+// Painting the area an edit may change: a drag paints (or erases) with a
+// round brush instead of placing arrows
+export interface PaintTool {
+  strokes: PaintStroke[]
+  // Brush radius, as a share of the picture's shorter side
+  size: number
+  erase: boolean
+  onStroke: (stroke: PaintStroke) => void
 }
 
 // Where a vision model found the things the arrows point at, and the faces
@@ -36,6 +47,9 @@ interface Props {
   // arrows" edit replaced
   overlayUrl?: string | null
   touchUp?: TouchUp | null
+  // Set while the paint tool is in use: the arrows are then neither shown
+  // nor placed
+  paint?: PaintTool | null
   boxes?: FoundBox[]
 }
 
@@ -52,6 +66,10 @@ interface Props {
 // Room to scroll the zoomed picture past its top and bottom edges, so a corner
 // can be moved out from under the labels and buttons that sit over the stage
 const OVERSCROLL = 56
+
+// Pointer travel (px) between two points of a brush stroke: closer ones add
+// nothing that can be seen
+const STROKE_STEP = 1.5
 
 // Pointer travel (px) before a press on an arrow counts as a drag, so a click
 // or a jittery tap selects the arrow instead of nudging it
@@ -78,6 +96,7 @@ export function MarkedImage({
   onActivate,
   overlayUrl,
   touchUp,
+  paint,
   boxes,
 }: Props) {
   const { zoom, sizerRef, paneRef, contentRef } = useZoom({ overscroll: OVERSCROLL })
@@ -92,6 +111,12 @@ export function MarkedImage({
   // the ring would be somewhere the next click does not go, so it is not
   // shown again until the pointer moves
   const [hover, setHover] = useState<{ x: number; y: number; zoom: number } | null>(null)
+  // The brush stroke being painted: shown as it grows, handed over when the
+  // pointer is let go. (`brush` is the same stroke for the handlers, which
+  // may run several times between two renders.)
+  const [stroke, setStroke] = useState<PaintStroke | null>(null)
+  const brush = useRef<{ id: number; stroke: PaintStroke; x: number; y: number; stop: () => void } | null>(null)
+  const maskId = useId()
 
   const toPicture = (e: React.PointerEvent, svg: Element) => {
     const rect = svg.getBoundingClientRect()
@@ -128,6 +153,81 @@ export function MarkedImage({
     const t = tap.current
     tap.current = null
     if (t && t.id === e.pointerId) place(t.x, t.y)
+  }
+
+  // A brush stroke runs from the press to the release, wherever the pointer
+  // goes meanwhile (it is captured). It must not become part of a pinch: a
+  // second finger coming down throws away what the first had begun.
+  const endStroke = (keep: boolean) => {
+    const b = brush.current
+    if (!b) return
+    brush.current = null
+    b.stop()
+    setStroke(null)
+    if (keep) paint?.onStroke(b.stroke)
+  }
+  const beginStroke = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!paint || e.button !== 0 || brush.current) return
+    e.preventDefault()
+    // The brush has the stage now: Space, + and − are for moving and zooming
+    // the picture, not for the text field the cursor was in (and on a phone
+    // the keyboard gets out of the way)
+    const focused = document.activeElement
+    if (focused instanceof HTMLElement && focused !== document.body) focused.blur()
+    const svg = e.currentTarget
+    try {
+      svg.setPointerCapture(e.pointerId)
+    } catch {
+      // (a pointer that is already gone: the stroke ends with the next event)
+    }
+    const id = e.pointerId
+    const another = (other: PointerEvent) => {
+      if (other.pointerType === 'touch' && other.pointerId !== id) endStroke(false)
+    }
+    // (window, capture: the pane keeps a second finger's press to itself)
+    window.addEventListener('pointerdown', another, true)
+    // Esc takes the stroke back while it is being drawn — and is used up by
+    // that: it must not go on to close the studio around the painting
+    const escape = (key: KeyboardEvent) => {
+      // (Enter waits for the stroke to be finished: sending now would leave
+      // it out of the edit)
+      if (key.key === 'Enter') {
+        key.preventDefault()
+        key.stopPropagation()
+        return
+      }
+      if (key.key !== 'Escape') return
+      key.preventDefault()
+      key.stopPropagation()
+      endStroke(false)
+    }
+    window.addEventListener('keydown', escape, true)
+    const p = toPicture(e, svg)
+    const started: PaintStroke = { points: [{ x: reach(p.x), y: reach(p.y) }], r: paint.size, erase: paint.erase }
+    brush.current = {
+      id,
+      stroke: started,
+      x: e.clientX,
+      y: e.clientY,
+      stop: () => {
+        window.removeEventListener('pointerdown', another, true)
+        window.removeEventListener('keydown', escape, true)
+      },
+    }
+    setStroke(started)
+  }
+  const moveStroke = (e: React.PointerEvent<SVGSVGElement>) => {
+    const p = toPicture(e, e.currentTarget)
+    setHover({ ...p, zoom: zoom.zoom })
+    const b = brush.current
+    if (!b || b.id !== e.pointerId) return
+    // (a release that never arrived here: the button is up, the stroke is over)
+    if (e.pointerType === 'mouse' && e.buttons === 0) return endStroke(true)
+    if (Math.hypot(e.clientX - b.x, e.clientY - b.y) < STROKE_STEP) return
+    b.x = e.clientX
+    b.y = e.clientY
+    b.stroke = { ...b.stroke, points: [...b.stroke.points, { x: reach(p.x), y: reach(p.y) }] }
+    setStroke(b.stroke)
   }
 
   // The picture's box as drawn — the overlays' coordinates are its screen
@@ -256,7 +356,78 @@ export function MarkedImage({
             )}
           </svg>
         )}
-        {box && interactive && !touchUp && (
+        {box && interactive && !touchUp && paint && (
+          <svg
+            // A drag here paints: it does not move the zoomed picture (Space,
+            // the middle button, the wheel and two fingers still do)
+            data-own-drag
+            // (what is painted, for the end-to-end checks to read)
+            data-paint={JSON.stringify(stroke ? [...paint.strokes, stroke] : paint.strokes)}
+            className="absolute inset-0 h-full w-full touch-none select-none"
+            style={{ cursor }}
+            viewBox={`0 0 ${box.width} ${box.height}`}
+            onPointerDown={beginStroke}
+            onPointerMove={moveStroke}
+            onPointerUp={(e) => brush.current?.id === e.pointerId && endStroke(true)}
+            onPointerCancel={(e) => brush.current?.id === e.pointerId && endStroke(false)}
+            onPointerLeave={() => setHover(null)}
+          >
+            {/* The painted area as one even tint: strokes that cross don't
+                darken each other, and an eraser stroke takes away whatever
+                was painted before it */}
+            <mask id={maskId} maskUnits="userSpaceOnUse" x={0} y={0} width={box.width} height={box.height}>
+              {(stroke ? [...paint.strokes, stroke] : paint.strokes).map((s, i) => {
+                const colour = s.erase ? '#000' : '#fff'
+                const r = s.r * drawnUnit
+                return s.points.length === 1 ? (
+                  <circle key={i} cx={s.points[0].x * box.width} cy={s.points[0].y * box.height} r={r} fill={colour} />
+                ) : (
+                  <polyline
+                    key={i}
+                    points={s.points.map((p) => `${p.x * box.width},${p.y * box.height}`).join(' ')}
+                    fill="none"
+                    stroke={colour}
+                    strokeWidth={2 * r}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )
+              })}
+            </mask>
+            <rect
+              data-paint-tint
+              width={box.width}
+              height={box.height}
+              fill={`rgba(${PAINT_TINT.r},${PAINT_TINT.g},${PAINT_TINT.b},${(PAINT_TINT.a / 255).toFixed(2)})`}
+              mask={`url(#${maskId})`}
+              style={{ pointerEvents: 'none' }}
+            />
+            {hover && hover.zoom === zoom.zoom && (
+              <g style={{ pointerEvents: 'none' }}>
+                {/* The brush, at the size it has on the picture */}
+                <circle
+                  cx={hover.x * box.width}
+                  cy={hover.y * box.height}
+                  r={Math.max(2, paint.size * drawnUnit)}
+                  fill="none"
+                  stroke="rgba(0,0,0,0.6)"
+                  strokeWidth={3}
+                />
+                <circle
+                  data-paint-ring
+                  cx={hover.x * box.width}
+                  cy={hover.y * box.height}
+                  r={Math.max(2, paint.size * drawnUnit)}
+                  fill="none"
+                  stroke={paint.erase ? '#ff9f0a' : '#fff'}
+                  strokeWidth={1.5}
+                  strokeDasharray={paint.erase ? '5 4' : undefined}
+                />
+              </g>
+            )}
+          </svg>
+        )}
+        {box && interactive && !touchUp && !paint && (
           <svg
             className="absolute inset-0 h-full w-full touch-none select-none"
             style={{ cursor }}
@@ -387,4 +558,10 @@ export function MarkedImage({
 
 function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v))
+}
+
+// A brush may be dragged past the picture's edge (to paint right up to it),
+// though not arbitrarily far
+function reach(v: number): number {
+  return Math.min(1.5, Math.max(-0.5, v))
 }
