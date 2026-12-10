@@ -112,10 +112,14 @@ export function refusalDetail(said: string | undefined): string | undefined {
 function readAnswer(text: string): ApiResponse {
   const trimmed = text.trim()
   let chunks: ApiResponse[]
+  // An event that can't be read (the stream broke off inside it): what came
+  // whole before it still counts, if a picture is among it
+  let unreadable: unknown = null
   if (trimmed.startsWith('{')) chunks = [JSON.parse(trimmed) as ApiResponse]
   else if (trimmed.startsWith('[')) chunks = JSON.parse(trimmed) as ApiResponse[]
   else {
-    chunks = trimmed
+    chunks = []
+    const events = trimmed
       .split(/\r?\n\r?\n/)
       .map((event) =>
         event
@@ -126,7 +130,14 @@ function readAnswer(text: string): ApiResponse {
           .trim(),
       )
       .filter((data) => data && data !== '[DONE]')
-      .map((data) => JSON.parse(data) as ApiResponse)
+    for (const data of events) {
+      try {
+        chunks.push(JSON.parse(data) as ApiResponse)
+      } catch (err) {
+        unreadable = err
+        break
+      }
+    }
   }
   const parts: ApiPart[] = []
   const whole: ApiResponse = { candidates: [{ content: { parts } }] }
@@ -146,6 +157,7 @@ function readAnswer(text: string): ApiResponse {
       } else parts.push(part)
     }
   }
+  if (unreadable && !parts.some((part) => part.inlineData?.data && !part.thought)) throw unreadable
   return whole
 }
 

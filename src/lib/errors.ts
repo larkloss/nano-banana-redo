@@ -72,6 +72,10 @@ export function classifyError(err: unknown): AttemptOutcome {
   if (status === 429) {
     return { kind: 'transient', reason: 'Rate limited (429)', retryDelayMs: extractRetryDelayMs(message) }
   }
+  // (Google's "aborted", "cancelled" and "timed out": try again, it says)
+  if (status === 408 || status === 409 || status === 499) {
+    return { kind: 'transient', reason: `Server error (${status})` }
+  }
   if (status !== null && status >= 500) {
     // (what the caller knows about it, said if the run gives up over it)
     const hint = (err as { hint?: unknown } | null)?.hint
@@ -84,7 +88,7 @@ export function classifyError(err: unknown): AttemptOutcome {
   if (err instanceof TypeError || /fetch|network|ECONN/i.test(message)) {
     return { kind: 'transient', reason: 'Network error' }
   }
-  return { kind: 'fatal', message: truncate(message, 300) }
+  return { kind: 'fatal', message: truncate(extractApiMessage(message) ?? message, 300) }
 }
 
 function isAbortError(err: unknown): boolean {

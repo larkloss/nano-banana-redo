@@ -127,6 +127,9 @@ let token: { value: string; expiresAt: number; clientId: string } | null = null
 // The token a new one was already asked for on the side
 let renewalTriedFor: string | null = null
 let expiryTimer: number | undefined
+// Why a sign-in is needed, when it is (said again when a later sign-in that
+// nobody clicked for is given up)
+let whyNeeded: string | null = null
 // Whoever waits for a token that takes a click
 const arrivals = new Set<(value: string) => void>()
 
@@ -139,8 +142,11 @@ function accept(response: TokenResponse, clientId: string): string {
   expiryTimer = window.setTimeout(() => {
     if (token?.value !== value) return
     token = null
+    whyNeeded = RAN_OUT
     setState({ status: 'needed', expiresAt: null, message: RAN_OUT })
   }, expiresAt - Date.now())
+  whyNeeded = null
+  sideUnanswered = false
   setState({ status: 'signed-in', expiresAt, message: null, before: true })
   const waiting = [...arrivals]
   arrivals.clear()
@@ -208,9 +214,15 @@ let lateTokensCount = true
 // longer awaited (it had taken too long): the page stops saying it is
 // signing in, and says what the window said
 function lateAnswer(problem: SignInProblem): void {
-  if (state.status !== 'signing-in' || attempt) return
+  if (attempt) return
+  // (also when the page had stopped saying so: a renewal on the side)
+  if (state.status !== 'signing-in' && !sideUnanswered) return
+  sideUnanswered = false
   failed(problem)
 }
+// A renewal on the side went unanswered and the panel was put back to
+// "signed in": what its window answers later is still said
+let sideUnanswered = false
 
 // A sign-in did not go through: said. While the sign-in from before still
 // works (a renewal on the side), also that requests go on with it — so that
@@ -220,6 +232,7 @@ function failed(problem: SignInProblem): void {
     token && token.expiresAt - Date.now() > LEAST_LEFT_MS
       ? ` Requests go on with the current sign-in until ${clock(token.expiresAt - LEAST_LEFT_MS)}, then wait for you.`
       : ''
+  whyNeeded = problem.message
   setState({
     status: problem.needsClick ? 'needed' : 'error',
     expiresAt: null,
@@ -323,6 +336,7 @@ function ask(oauth2: GoogleOauth2, clientId: string, email: string, fromClick: b
     }
     pending = mine
     lateTokensCount = true
+    sideUnanswered = false
     if (!fromClick) {
       timer = window.setTimeout(() => {
         if (pending !== mine) return
@@ -360,7 +374,8 @@ async function signInOnce(fromClick: boolean): Promise<string> {
     setState({ status: 'signing-in', message: null })
     const number = ++signInNumber
     const oauth2 = await loadScript()
-    if (givenUpNumber === number) throw new SignInProblem('Stopped.', true, true)
+    // (this one, or — it and a later one both given up — an earlier one)
+    if (number <= givenUpNumber) throw new SignInProblem('Stopped.', true, true)
     return await ask(oauth2, clientId, email, fromClick)
   } catch (err) {
     const problem =
@@ -374,7 +389,10 @@ async function signInOnce(fromClick: boolean): Promise<string> {
         // side, or the run has ended meanwhile), the page does not go on
         // saying so — an answer that still comes counts all the same.
         if (attemptAwaited > 0 || arrivals.size > 0) setState({ message: UNANSWERED })
-        else notSigningIn()
+        else {
+          notSigningIn()
+          sideUnanswered = true
+        }
       }
     } else if (!problem.replaced && state.status !== 'signed-in') failed(problem)
     throw problem
@@ -439,10 +457,14 @@ function giveUpQuietSignIn(): void {
 // The state when no sign-in is under way after all
 function notSigningIn(): void {
   if (state.status !== 'signing-in') return
+  // (a token in its last minute is no longer handed out: with requests
+  // waiting for a new one, the page does not call itself signed in on it)
+  const signedIn =
+    token !== null && (token.expiresAt - Date.now() > LEAST_LEFT_MS || (held === 0 && arrivals.size === 0))
   setState({
-    status: token ? 'signed-in' : state.before ? 'needed' : 'signed-out',
-    expiresAt: token?.expiresAt ?? null,
-    message: !token && state.before ? RAN_OUT : null,
+    status: signedIn ? 'signed-in' : state.before ? 'needed' : 'signed-out',
+    expiresAt: signedIn ? token!.expiresAt : null,
+    message: !signedIn && state.before ? whyNeeded : null,
   })
 }
 
@@ -511,7 +533,8 @@ export async function getAccessToken(signal?: AbortSignal): Promise<string> {
 export function dropToken(value: string): void {
   if (token?.value !== value) return
   forget()
-  setState({ status: 'needed', expiresAt: null, message: 'Google no longer accepted the sign-in.' })
+  whyNeeded = 'Google no longer accepted the sign-in.'
+  setState({ status: 'needed', expiresAt: null, message: whyNeeded })
 }
 
 // "Sign in with Google": call from a click
@@ -527,6 +550,8 @@ export async function signOut(): Promise<void> {
   pending = null
   // (a window still open from before does not sign the page in again)
   lateTokensCount = false
+  sideUnanswered = false
+  whyNeeded = null
   setState({ status: 'signed-out', expiresAt: null, message: null, before: false })
   if (!value) return
   try {

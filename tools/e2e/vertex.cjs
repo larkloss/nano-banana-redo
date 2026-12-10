@@ -907,23 +907,43 @@ const image = (call) => config(call).imageConfig || {}
     net.script.push({ status: 400, name: 'FAILED_PRECONDITION', message: 'The operation was aborted.' })
     const bar = await run(p)
     check('an error of the API whose text says “aborted” is shown as that error — not as a stopped run or a missing key', /Request rejected \(400\)\. The operation was aborted\./.test(bar) && !/Stopped|API key/.test(bar), short(bar, 160))
+    let sent = net.vertex.length
+    net.script.push({ status: 409, name: 'ABORTED', message: 'The operation was aborted.' })
+    const retried = await run(p)
+    check('Google’s “aborted” as it really travels (409) is taken like a server error: the request is sent again and brings the picture', net.vertex.length === sent + 2 && /All 1 image are ready/.test(retried), `${net.vertex.length - sent} requests · ${short(retried, 100)}`)
+
+    // The sign-in turned away by the API, the new one's window unanswered, the run stopped: the panel keeps the real reason
+    await setGis(p, { mode: 'hang' })
+    net.script.push({ status: 401, name: 'UNAUTHENTICATED', message: 'Request had invalid authentication credentials.' })
+    const endedBefore = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await p.waitForSelector('aside [data-vertex-state="signing-in"]')
+    await sleep(500)
+    await p.locator('main button', { hasText: /^Stop$/ }).click()
+    await p.waitForFunction((before) => window.__ended > before, endedBefore)
+    await sleep(200)
+    const why = await panelState(p).innerText()
+    check('after Stop the panel says why a sign-in is needed — Google no longer accepted it — and not that it “ran out”', (await stateOf(p)).status === 'needed' && /Google no longer accepted the sign-in/.test(why) && !/run out/.test(why), short(why, 160))
+    await setGis(p, { mode: 'grant' })
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
   {
-    // Google's script takes six seconds to arrive; a run is started and stopped meanwhile, then started again
+    // Google's script takes six seconds to arrive; a run is started and stopped meanwhile — twice — then started again
     const { p, net, errors, context } = await open(browser, helper, pictures, { scriptDelay: 6000 })
     let ended = await p.evaluate(() => window.__ended)
-    await generateButton(p).click()
-    await sleep(700)
-    await p.locator('main button', { hasText: /^Stop$/ }).click()
-    await p.waitForFunction((before) => window.__ended > before, ended)
+    for (let i = 0; i < 2; i++) {
+      await generateButton(p).click()
+      await sleep(600)
+      await p.locator('main button', { hasText: /^Stop$/ }).click()
+      await p.waitForFunction((before) => window.__ended > before, ended)
+      ended = await p.evaluate(() => window.__ended)
+    }
     const stopped = await stateOf(p)
-    ended = await p.evaluate(() => window.__ended)
     await generateButton(p).click()
     await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 }).catch(() => undefined)
     const gis = await gisState(p)
-    check('a run stopped while Google’s script was still loading leaves nothing behind: the next run signs in by itself (once) and gets its picture, with no click', /All 1 image are ready/.test(await barText(p)) && gis.calls.length === 1 && net.vertex.length === 1 && (await banner(p).count()) === 0 && stopped.status === 'signed-out', `${gis.calls.length} sign-in(s), ${net.vertex.length} request(s), stopped: ${stopped.status}, banners: ${await p.evaluate(() => window.__banners)}, ${short(await barText(p), 60)}`)
+    check('runs stopped while Google’s script was still loading leave nothing behind: the next run signs in by itself (Google is asked once, not once per stopped run) and gets its picture, with no click', /All 1 image are ready/.test(await barText(p)) && gis.calls.length === 1 && net.vertex.length === 1 && (await banner(p).count()) === 0 && stopped.status === 'signed-out', `${gis.calls.length} sign-in(s), ${net.vertex.length} request(s), stopped: ${stopped.status}, banners: ${await p.evaluate(() => window.__banners)}, ${short(await barText(p), 60)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -932,12 +952,15 @@ const image = (call) => config(call).imageConfig || {}
     const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { expiresIn: 299 } })
     await signInButton(p).click()
     await p.waitForSelector('aside [data-vertex-state="signed-in"]')
-    await setGis(p, { mode: 'hang' })
+    await setGis(p, { mode: 'closed', delay: 24000 })
     const bar = await run(p)
     const renewing = await stateOf(p)
     await sleep(21000)
     const later = await stateOf(p)
-    check('a renewal on the side that never answers does not leave the panel on “Signing in” after the run: it says again until when the sign-in lasts', /All 1 image are ready/.test(bar) && renewing.status === 'signing-in' && later.status === 'signed-in' && /Signed in until/.test(later.text) && (await gisState(p)).calls.length === 2, `${renewing.status} → ${later.text.slice(0, 40)}`)
+    check('a renewal on the side that does not answer does not leave the panel on “Signing in” after the run: it says again until when the sign-in lasts', /All 1 image are ready/.test(bar) && renewing.status === 'signing-in' && later.status === 'signed-in' && /Signed in until/.test(later.text) && (await gisState(p)).calls.length === 2, `${renewing.status} → ${later.text.slice(0, 40)}`)
+    await p.waitForSelector('aside [data-vertex-state="needed"]', { timeout: 8000 }).catch(() => undefined)
+    const closedLate = await panelState(p).innerText()
+    check('… and when its window is closed after that, the panel says so, and that requests go on with the current sign-in for now', /Sign-in needed again/.test(closedLate) && /closed before it finished/.test(closedLate) && /Requests go on with the current sign-in until/.test(closedLate), short(closedLate, 200))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -945,12 +968,17 @@ const image = (call) => config(call).imageConfig || {}
     // What a stream may hold besides a picture
     const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { imageSize: '4K', attemptsCap: 1 } })
     const event = (chunk) => `data: ${JSON.stringify(chunk)}\r\n\r\n`
+    let sentBroken = 0
     net.script.push({ raw: event({ candidates: [{ content: { role: 'model', parts: [] }, finishMessage: 'Unable to show the generated image. Support codes: 39322892' }] }) })
     let bar = await run(p)
     check('Google’s words in a stream count also when no ending is named with them: the try is said to be turned down by the people filter, not “cut off”', /the last try turned down by Google’s people filter \(people or faces are not allowed by the request’s settings\)/.test(bar) && !/cut off/.test(bar), short(bar, 200))
     net.script.push({ finish: 'MAX_TOKENS', said: 'The answer ran out of room before the picture.' })
     bar = await run(p)
     const title = await p.evaluate(() => [...document.querySelectorAll('main [title]')].map((el) => el.title).find((t) => /ran out of room/.test(t)) || '')
+    sentBroken = net.vertex.length
+    net.script.push({ raw: event({ candidates: [{ content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: pictures.answer } }] } }] }) + 'data: {"candidates":[{"content":{"role":"mod' })
+    const whole = await run(p)
+    check('a picture that arrived whole counts even if the stream breaks off in the event after it: one request, one picture', net.vertex.length === sentBroken + 1 && /All 1 image are ready/.test(whole) && (await pictureCount(p)) === 1, short(whole, 100))
     check('an answer that ended for a reason that is no refusal is not called one: “came back without a picture”, with Google’s words behind it', /the last try came back without a picture/.test(bar) && !/filter/.test(bar) && /No image in response — Google said: The answer ran out of room before the picture\./.test(title), `${short(bar, 90)} · ${short(title, 120)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
