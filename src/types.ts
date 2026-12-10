@@ -27,6 +27,12 @@ export type OmniResolution = '360p' | '720p' | '1080p' | '4k'
 // be chosen (Nano Banana 3). Google's own default is 'medium'.
 export type ThinkingChoice = 'minimal' | 'medium' | 'high'
 
+// Vertex AI's imageConfig.personGeneration: adults and children (ALLOW_ALL),
+// adults only (ALLOW_ADULT), or the field left out so the model decides
+export type VertexPeople = 'all' | 'adult' | 'model'
+// … and imageConfig.prominentPeople
+export type VertexProminent = 'allow' | 'block'
+
 export interface Settings {
   modelId: string
   systemInstruction: string
@@ -43,6 +49,11 @@ export interface Settings {
   // Nano Banana 3 / 2.1 grounding tools — opt-in, both off by default
   groundWebSearch: boolean
   groundImageSearch: boolean
+  // Whether people may be drawn, and prominent people — only sent when
+  // Google's models are reached through Vertex AI (the Gemini API has no
+  // such fields)
+  vertexPeople: VertexPeople
+  vertexProminent: VertexProminent
   // Overrides the selected non-Gemini preset's ID — lets a brand-new model be used
   // by typing its ID, without waiting for a code change. Empty = use preset.
   xaiModelId: string

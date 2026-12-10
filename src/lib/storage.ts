@@ -31,6 +31,8 @@ export const DEFAULT_SETTINGS: Settings = {
   openaiModeration: 'auto',
   groundWebSearch: false,
   groundImageSearch: false,
+  vertexPeople: 'all',
+  vertexProminent: 'allow',
   xaiModelId: '',
   format: 'png',
   targetCount: 5,
@@ -58,6 +60,8 @@ export function normalizeSettings(raw: unknown): Settings {
   if (parsed.openaiModeration !== 'low') parsed.openaiModeration = 'auto'
   parsed.groundWebSearch = parsed.groundWebSearch === true
   parsed.groundImageSearch = parsed.groundImageSearch === true
+  if (!['all', 'adult', 'model'].includes(parsed.vertexPeople)) parsed.vertexPeople = 'all'
+  if (parsed.vertexProminent !== 'block') parsed.vertexProminent = 'allow'
   if (typeof parsed.xaiModelId !== 'string') parsed.xaiModelId = ''
   if (parsed.format !== 'jpg') parsed.format = 'png'
   if (typeof parsed.systemInstruction !== 'string') parsed.systemInstruction = ''

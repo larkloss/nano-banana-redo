@@ -30,6 +30,9 @@ export interface ModelInfo {
   // and a black-and-white mask of the same size) — what painted edits in the
   // edit studio are made with
   supportsMaskEdit?: boolean
+  // The model's name on Google Cloud (Vertex AI). Without one the model is
+  // not offered through Vertex AI.
+  vertexId?: string
 }
 
 const EXTENDED_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '4:1', '1:8', '8:1']
@@ -82,6 +85,7 @@ export const MODELS: ModelInfo[] = [
     aspectRatios: EXTENDED_RATIOS,
     filenameSlug: 'nano-banana-3',
     supportsMaskEdit: true,
+    vertexId: 'gemini-nano-banana-3',
   },
   {
     id: 'gemini-nano-banana-2.1',
@@ -98,6 +102,7 @@ export const MODELS: ModelInfo[] = [
     supportsReferences: true,
     aspectRatios: EXTENDED_RATIOS,
     filenameSlug: 'nano-banana-2-1',
+    vertexId: 'gemini-nano-banana-2.1',
   },
   {
     id: 'gemini-3-pro-image-preview',
@@ -114,6 +119,8 @@ export const MODELS: ModelInfo[] = [
     supportsReferences: true,
     aspectRatios: EXTENDED_RATIOS,
     filenameSlug: 'pro',
+    // (no "-preview" on Google Cloud)
+    vertexId: 'gemini-3-pro-image',
   },
   {
     id: 'gemini-omni-1.1-flash',
