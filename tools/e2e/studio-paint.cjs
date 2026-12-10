@@ -626,7 +626,7 @@ const sizeOfPart = (helper, part) => helper.evaluate(async ({ data, mime }) => {
     const jpeg = await round('an answer as JPEG', [{ mode: 'jpeg' }], { result: true, tolerance: 48 })
     check('an answer returned as JPEG: a lossless PNG, identical outside the paint, the answer inside', untouchedOutside(jpeg.c) && jpeg.c.deepNear === jpeg.c.deep, kept(jpeg.c))
     check('… without a note about changes outside (recompression is not a change)', !/outside the painted area too/.test(jpeg.text) && /Only the painted area was taken/.test(jpeg.text))
-    check('… and with a line saying the answer came as a JPEG, so the painted part carries its compression', /answer came as a JPEG, not the lossless picture that was asked for/.test(jpeg.text), jpeg.text.replace(/\s+/g, ' ').slice(-200))
+    check('… and with a line saying the answer came as a JPEG, so the painted part carries its compression', /answer came as a JPEG — the painted part carries its compression/.test(jpeg.text), jpeg.text.replace(/\s+/g, ' ').slice(-200))
 
     const half = await round('an answer at half size', [{ mode: 'half' }], { result: true, tolerance: 48 })
     check('an answer at half the size: scaled back up, identical outside the paint, the answer inside', untouchedOutside(half.c) && half.c.deepNear === half.c.deep && !/outside the painted area too/.test(half.text), kept(half.c))

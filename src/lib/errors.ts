@@ -22,6 +22,11 @@ export function classifyResponse(parsed: ParsedResponse): AttemptOutcome {
   if (parsed.finishReason && MODERATION_FINISH_REASONS.has(parsed.finishReason)) {
     return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason}${said(parsed)}` }
   }
+  // No picture, and the provider's own words about it: a refusal by another
+  // name (Google also ends such answers with OTHER or NO_IMAGE)
+  if (parsed.detail) {
+    return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason ?? 'no picture'}${said(parsed)}` }
+  }
   const detail = parsed.text ? ` ("${truncate(parsed.text, 80)}")` : ''
   return { kind: 'empty', reason: `No image in response${detail}` }
 }
@@ -108,7 +113,17 @@ function extractApiMessage(message: string): string | null {
   // its end
   const m =
     message.match(/"message"\s*:\s*"((?:[^"\\]|\\.)+)"/) ?? message.match(/"error"\s*:\s*"((?:[^"\\]|\\.)+)"/)
-  return m ? m[1].replace(/\\n/g, ' ').replace(/\\(.)/g, '$1') : null
+  return m ? jsonText(m[1]) : null
+}
+
+// The inside of a JSON string as the text it stands for (\" \u003d \n …),
+// on one line
+export function jsonText(inside: string): string {
+  try {
+    return (JSON.parse(`"${inside}"`) as string).replace(/\s+/g, ' ')
+  } catch {
+    return inside.replace(/\\n/g, ' ').replace(/\\(.)/g, '$1')
+  }
 }
 
 function truncate(s: string, max: number): string {

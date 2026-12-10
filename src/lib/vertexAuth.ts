@@ -115,8 +115,8 @@ const WINDOW_ERROR =
   ' If Google’s window showed an error, the setup guide in the settings panel says what each one means.'
 
 const BLOCKED =
-  'The browser did not open Google’s sign-in window by itself. Sign in with the button — and allow pop-ups for ' +
-  'this site, so that a long run can renew the sign-in on its own.'
+  'The browser did not open Google’s sign-in window. Sign in with the button — and allow pop-ups for this site, ' +
+  'so that a long run can renew the sign-in on its own.'
 
 // --- the token --------------------------------------------------------------
 
@@ -199,6 +199,17 @@ export function prepareSignIn(): void {
 // answer is awaited
 let client: { id: string; tokens: TokenClient } | null = null
 let pending: { resolve: (value: string) => void; reject: (problem: SignInProblem) => void } | null = null
+// Whether a token from a window nobody waits for any more is still taken
+// (yes after a sign-in that merely took long; no once the page signed out)
+let lateTokensCount = true
+
+// Google's window answered — closed, refused — after its sign-in was no
+// longer awaited (it had taken too long): the page stops saying it is
+// signing in, and says what the window said
+function lateAnswer(problem: SignInProblem): void {
+  if (state.status !== 'signing-in' || attempt) return
+  setState({ status: problem.needsClick ? 'needed' : 'error', expiresAt: null, message: problem.message })
+}
 
 function problemOf(code: string | undefined, detail: string | undefined): SignInProblem {
   if (code === 'popup_failed_to_open') return new SignInProblem(BLOCKED, true)
@@ -224,18 +235,35 @@ function tokenClient(oauth2: GoogleOauth2, clientId: string): TokenClient {
         callback: (response) => {
           const awaited = pending
           pending = null
-          // (a token that comes after its sign-in was given up on still counts)
-          if (response.access_token) {
-            const value = accept(response, clientId)
-            awaited?.resolve(value)
-          } else {
-            awaited?.reject(problemOf(response.error, response.error_description))
+          if (!response.access_token) {
+            const problem = problemOf(response.error, response.error_description)
+            if (awaited) awaited.reject(problem)
+            else lateAnswer(problem)
+            return
           }
+          // A token nobody may use any more — the page was signed out since
+          // its window opened, the client ID is another one now, or Vertex
+          // AI is no longer the access — is given straight back
+          const access = getGoogleAccess()
+          if (access.mode !== 'vertex' || access.clientId !== clientId || (!awaited && !lateTokensCount)) {
+            try {
+              oauth2.revoke(response.access_token)
+            } catch {
+              // (it runs out by itself within the hour)
+            }
+            awaited?.reject(new SignInProblem('The sign-in was given back: the settings changed meanwhile.', true))
+            return
+          }
+          // (a token that comes after its sign-in was given up on still counts)
+          const value = accept(response, clientId)
+          awaited?.resolve(value)
         },
         error_callback: (error) => {
           const awaited = pending
           pending = null
-          awaited?.reject(problemOf(error.type, error.message))
+          const problem = problemOf(error.type, error.message)
+          if (awaited) awaited.reject(problem)
+          else lateAnswer(problem)
         },
       }),
     }
@@ -261,6 +289,7 @@ function ask(oauth2: GoogleOauth2, clientId: string, email: string, fromClick: b
       },
     }
     pending = mine
+    lateTokensCount = true
     if (!fromClick) {
       timer = window.setTimeout(() => {
         if (pending !== mine) return
@@ -285,6 +314,10 @@ function ask(oauth2: GoogleOauth2, clientId: string, email: string, fromClick: b
 let attempt: Promise<string> | null = null
 let attemptFromClick = false
 let attemptAwaited = 0
+// Sign-ins are numbered; one that was given up before Google was even asked
+// (its script still loading) does not ask
+let signInNumber = 0
+let givenUpNumber = 0
 
 async function signInOnce(fromClick: boolean): Promise<string> {
   try {
@@ -292,7 +325,10 @@ async function signInOnce(fromClick: boolean): Promise<string> {
     if (!canSignIn()) throw new SignInProblem('Google’s sign-in only works on the hosted site.', false)
     if (!clientId) throw new SignInProblem('The OAuth client ID is missing — fill it in first.', false)
     setState({ status: 'signing-in', message: null })
-    return await ask(await loadScript(), clientId, email, fromClick)
+    const number = ++signInNumber
+    const oauth2 = await loadScript()
+    if (givenUpNumber === number) throw new SignInProblem('Stopped.', true, true)
+    return await ask(oauth2, clientId, email, fromClick)
   } catch (err) {
     const problem =
       err instanceof SignInProblem ? err : new SignInProblem(err instanceof Error ? err.message : String(err), false)
@@ -302,7 +338,18 @@ async function signInOnce(fromClick: boolean): Promise<string> {
       // (still "signing in": the window may be open, with someone reading it)
       if (state.status === 'signing-in') setState({ message: UNANSWERED })
     } else if (!problem.replaced && state.status !== 'signed-in') {
-      setState({ status: problem.needsClick ? 'needed' : 'error', expiresAt: null, message: problem.message })
+      // A renewal on the side that did not go through, while the old
+      // sign-in still works: said, so that pictures still arriving under
+      // "sign-in needed" are no puzzle
+      const goesOn =
+        token && token.expiresAt - Date.now() > LEAST_LEFT_MS
+          ? ` Requests go on with the current sign-in until ${clock(token.expiresAt - LEAST_LEFT_MS)}, then wait for you.`
+          : ''
+      setState({
+        status: problem.needsClick ? 'needed' : 'error',
+        expiresAt: null,
+        message: `${problem.message}${goesOn}`,
+      })
     }
     throw problem
   }
@@ -349,14 +396,29 @@ let held = 0
 // its click, which may open a window. (If Google's window answers after
 // all, the token still counts.)
 function giveUpQuietSignIn(): void {
-  if (!attempt || attemptFromClick || attemptAwaited > 0 || !pending) return
-  const awaited = pending
-  pending = null
-  awaited.reject(new SignInProblem('Stopped.', true, true))
-  if (state.status === 'signing-in') {
-    setState({ status: token ? 'signed-in' : 'signed-out', expiresAt: token?.expiresAt ?? null, message: null })
+  if (!attempt || attemptFromClick || attemptAwaited > 0) return
+  if (pending) {
+    const awaited = pending
+    pending = null
+    awaited.reject(new SignInProblem('Stopped.', true, true))
+  } else {
+    // (Google's script is still loading: the sign-in is not to ask once it has)
+    givenUpNumber = signInNumber
   }
+  notSigningIn()
 }
+
+// The state when no sign-in is under way after all
+function notSigningIn(): void {
+  if (state.status !== 'signing-in') return
+  setState({
+    status: token ? 'signed-in' : state.before ? 'needed' : 'signed-out',
+    expiresAt: token?.expiresAt ?? null,
+    message: null,
+  })
+}
+
+const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
 // A token that is good for a request made now. Does not fail because a
 // sign-in takes a click: it waits for the click (see above). Ends with an
@@ -411,6 +473,9 @@ export async function getAccessToken(signal?: AbortSignal): Promise<string> {
     clearTimeout(notice)
     arrivals.delete(arrived)
     release()
+    // Stopped while waiting for a window that had not answered: with nobody
+    // waiting and no sign-in under way, the page is not "signing in" any more
+    if (signal?.aborted && held === 0 && !attempt && !pending) notSigningIn()
   }
 }
 
@@ -432,7 +497,9 @@ export async function signOut(): Promise<void> {
   forget()
   pending?.reject(new SignInProblem('Signed out.', true, true))
   pending = null
-  setState({ status: 'signed-out', expiresAt: null, message: null })
+  // (a window still open from before does not sign the page in again)
+  lateTokensCount = false
+  setState({ status: 'signed-out', expiresAt: null, message: null, before: false })
   if (!value) return
   try {
     const oauth2 = await loadScript()

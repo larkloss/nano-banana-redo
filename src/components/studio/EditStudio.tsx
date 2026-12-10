@@ -1401,8 +1401,7 @@ function paintNotes(results: EditVersion[]): string[] {
   }
   if (painted.some((v) => v.paint!.info.jpeg)) {
     notes.push(
-      'The model’s answer came as a JPEG, not the lossless picture that was asked for — the painted part carries ' +
-        'its compression. Everything else is untouched.',
+      'The model’s answer came as a JPEG — the painted part carries its compression. Everything else is untouched.',
     )
   }
   if (painted.every((v) => v.paint!.info.insideChange < 1)) {

@@ -67,13 +67,37 @@ export function onGoogleAccessChange(listener: () => void): () => void {
 }
 
 // Another tab changed it: this one shows and uses the same from then on
-// (and can't write its own, older copy back over it)
+// (and can't write its own, older copy back over it) — but not in the middle
+// of a run. A run keeps the project and the sign-in it started with; what
+// the other tab changed is taken over when the run has ended.
+let runs = 0
+let changedElsewhere = false
+
+function takeOver(): void {
+  changedElsewhere = false
+  current = load()
+  listeners.forEach((listener) => listener())
+}
+
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
     if (event.key !== ACCESS_KEY && event.key !== null) return
-    current = load()
-    listeners.forEach((listener) => listener())
+    if (runs > 0) changedElsewhere = true
+    else takeOver()
   })
+}
+
+// Call when a run through Vertex AI starts; call what it returns when the
+// run has ended
+export function holdGoogleAccess(): () => void {
+  runs += 1
+  let over = false
+  return () => {
+    if (over) return
+    over = true
+    runs -= 1
+    if (runs === 0 && changedElsewhere) takeOver()
+  }
 }
 
 export function useGoogleAccess(): GoogleAccess {

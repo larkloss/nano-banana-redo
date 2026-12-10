@@ -10,6 +10,7 @@ export function friendlyReason(reason: string | null): string | null {
   if (/no change near the arrows/i.test(text)) return 'changed nothing near the arrows'
   if (/changed the picture.s shape/i.test(text)) return 'changed the picture’s shape'
   if (/drew a different picture/i.test(text)) return 'drew a different picture'
+  if (/answer was cut off/i.test(text)) return 'was cut off before the picture came'
   if (/answer could not be read/i.test(text)) return 'came back unreadable'
   if (/^No image in response/i.test(text)) return 'came back without a picture'
   if (/rate limited/i.test(text)) return 'rate limited, pausing briefly'
@@ -20,3 +21,6 @@ export function friendlyReason(reason: string | null): string | null {
 // Whether a failure was Google's filter for people (children, prominent
 // people): the settings for it are worth a look then
 export const isPeopleFilter = (reason: string | null) => Boolean(reason && /Google’s people filter: /.test(reason))
+// … and whether it was (also) the one for children
+export const isChildFilter = (reason: string | null) =>
+  Boolean(reason && /Google’s people filter: [^.]*(children|a child)/.test(reason))

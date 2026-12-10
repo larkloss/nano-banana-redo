@@ -10,6 +10,7 @@ import { mockCallGenerate, isMockMode } from '../lib/mockGemini'
 import { runGeneration } from '../lib/retryEngine'
 import { processImagePart, processVideoPart } from '../lib/imageUtils'
 import { getModel, getProvider } from '../lib/models'
+import { holdGoogleAccess } from '../lib/googleAccess'
 
 export const IDLE_RUN_STATE: RunState = {
   status: 'idle',
@@ -124,6 +125,8 @@ export function useRetryRun() {
 
       let summary: RunSummary
       const caller = pickCaller(settings, options.vertex)
+      // (a run keeps the Vertex AI settings it started with, whatever another tab changes meanwhile)
+      const release = options.vertex ? holdGoogleAccess() : null
       try {
         summary = await runGeneration(
           options.wrapCaller ? options.wrapCaller(caller) : caller,
@@ -144,6 +147,8 @@ export function useRetryRun() {
           attempts: 0,
           errorMessage: err instanceof Error ? err.message : String(err),
         }
+      } finally {
+        release?.()
       }
       await Promise.all(pending)
       setRunState((prev) => ({

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { LaneState, RunState } from '../../types'
-import { friendlyReason, isPeopleFilter } from '../../lib/friendly'
+import { friendlyReason, isChildFilter, isPeopleFilter } from '../../lib/friendly'
 
 interface Props {
   runState: RunState
@@ -124,8 +124,10 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
         Hit the try limit with {runState.collected} of {runState.target}
         {runState.lastFailure ? ` — the last try ${friendlyReason(runState.lastFailure)}` : ''}.{' '}
         {isPeopleFilter(runState.lastFailure)
-          ? 'See “People” and “Prominent people” in the settings panel (Picture) — drawing children may also need ' +
-            'Google’s approval for the project.'
+          ? 'See “People” and “Prominent people” in the settings panel (Picture)' +
+            (isChildFilter(runState.lastFailure)
+              ? ' — drawing children may also need Google’s approval for the project.'
+              : '.')
           : 'Raise “Max attempts” or soften the prompt, then go again.'}
       </span>
     ),

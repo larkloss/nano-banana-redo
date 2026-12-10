@@ -98,6 +98,7 @@ One-time setup (the panel has the same steps, with the address to copy):
 4. The consent screen: with the audience *Internal* (possible when the project belongs to an
    organisation) nothing more is needed; while it is *External* and in *Testing*, add your
    Google account as a test user (Google then asks for your consent again every seven days).
+   The first time, Google's window may say "Google hasn't verified this app": choose Continue.
 5. Allow pop-ups for the site, so that a long run can renew the sign-in on its own.
 
 Good to know:
@@ -108,7 +109,8 @@ Good to know:
 - If Google's sign-in window shows an error instead of a sign-in, the error names the cause:
   `origin_mismatch` (the page's address is not among the client's authorised JavaScript
   origins), `invalid_client` (the client ID is wrong), `access_denied` (the consent screen is
-  in Testing and the account is not a test user). The panel's guide lists them too.
+  in Testing and the account is not a test user), `org_internal` (the audience is Internal
+  and the account is not in the organisation). The panel's guide lists them too.
 - The two people settings are permissions, not exemptions: Google's filters still apply. When
   Google says which filter turned a picture down (children, prominent people), the page says
   so. If a model refuses the request over "Prominent people: Allowed" or over the request for
@@ -124,9 +126,13 @@ Good to know:
   `strict-origin-when-cross-origin`.
 - 4K pictures are asked for as a stream, as Google advises for large pictures; the picture is
   the same.
-- Google signs a page in for about an hour at a time. The page renews the sign-in when it
-  runs out; if the browser holds the sign-in window back, the run pauses and a banner asks
-  for one click — nothing is lost, and Stop still works.
+- Google signs a page in for about an hour at a time. The page renews the sign-in in its
+  last minutes, while requests go on with the current one; if the browser holds the sign-in
+  window back until the sign-in has run out, the run pauses and a banner asks for one click —
+  nothing is lost, and Stop still works.
+- Changing the client ID, or choosing "Gemini API key", signs the page out of Google. Other
+  open tabs of the site follow the settings — a tab in the middle of a run when its run has
+  ended.
 - The project ID and client ID are kept in this browser only and are never synced. The
   sign-in itself is not stored anywhere: it lives in the tab's memory and goes to Google only.
 

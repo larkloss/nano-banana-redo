@@ -573,7 +573,7 @@ const image = (call) => config(call).imageConfig || {}
     const bar = await run(p)
     const after = await gisState(p)
     const state = await stateOf(p)
-    check('… and if the renewal on the side takes a click, the run still goes on with the token it has — the panel says a sign-in is needed, no banner', net.vertex.length === sent + 2 && net.vertex.slice(sent).every((c) => bearer(c) === after.granted[after.granted.length - 1]) && after.calls.length === gis.calls.length + 1 && /All 2 images are ready/.test(bar) && (await p.evaluate(() => window.__banners)) === 0 && state.status === 'needed', `${state.text.slice(0, 60)} · ${short(bar, 60)}`)
+    check('… and if the renewal on the side takes a click, the run still goes on with the token it has — the panel says a sign-in is needed, no banner', net.vertex.length === sent + 2 && net.vertex.slice(sent).every((c) => bearer(c) === after.granted[after.granted.length - 1]) && after.calls.length === gis.calls.length + 1 && /All 2 images are ready/.test(bar) && (await p.evaluate(() => window.__banners)) === 0 && state.status === 'needed' && /Requests go on with the current sign-in until \d{1,2}[:.]\d{2}/.test(await panelState(p).innerText()), `${state.text.slice(0, 60)} · ${short(bar, 60)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -737,10 +737,16 @@ const image = (call) => config(call).imageConfig || {}
     // What is typed in the two boxes
     await p.locator('aside input[aria-label="Google Cloud project ID"]').fill('My Project')
     await p.locator('aside input[aria-label="OAuth client ID"]').fill('GOCSPX-abcdefghijklmnop')
+    const whileTyping = await p.locator('aside [data-vertex-hint="client"]').count()
+    await p.keyboard.press('Tab')
     const hints = await p.locator('aside [data-vertex-hint]').allInnerTexts()
+    await p.locator('aside input[aria-label="Google Cloud project ID"]').fill('example.com:my-project')
+    await p.keyboard.press('Tab')
+    const legacy = await p.locator('aside [data-vertex-hint="project"]').count()
     await p.locator('aside input[aria-label="Google Cloud project ID"]').fill(PROJECT)
     await p.locator('aside input[aria-label="OAuth client ID"]').fill(CLIENT)
-    check('a project name typed for the ID, or a client secret for the client ID, gets a line saying so — gone again once they look right', hints.length === 2 && /does not look like a project ID/.test(hints[0]) && /ends in \.apps\.googleusercontent\.com/.test(hints[1]) && (await p.locator('aside [data-vertex-hint]').count()) === 0, hints.map((h) => h.slice(0, 40)).join(' | '))
+    await p.keyboard.press('Tab')
+    check('a project name typed for the ID, or a client secret for the client ID, gets a line saying so once the box is left (not while typing) — gone again once they look right; an older ID with a domain in front is not flagged', whileTyping === 0 && legacy === 0 && hints.length === 2 && /does not look like a project ID/.test(hints[0]) && /ends in \.apps\.googleusercontent\.com/.test(hints[1]) && /looks like the client secret/.test(hints[1]) && (await p.locator('aside [data-vertex-hint]').count()) === 0, hints.map((h) => h.slice(0, 40)).join(' | '))
 
     // The guide
     await p.locator('aside [data-vertex-guide] summary').click()
@@ -781,6 +787,83 @@ const image = (call) => config(call).imageConfig || {}
     const bar = await barText(p)
     await sleep(300)
     check('with several requests at a time, one that is only waiting for the sign-in gives up when the others bring the last picture: the run ends by itself, the banner goes, no extra request is sent', waiting && /All 1 image are ready/.test(bar) && /1 of 1 ready/.test(bar) && /2 tries/.test(bar) && net.vertex.length === 2 && (await banner(p).count()) === 0, `${net.vertex.length} requests · ${short(bar, 80)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+
+  // ---- 4d. Two tabs; a window that answers late; a token that comes after the sign-out ---------
+  {
+    // Tab B is in a run when tab A changes the project ID and the client ID
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { targetCount: 2 } })
+    net.script.push({ hold: true })
+    const ended = await p.evaluate(() => window.__ended)
+    await p.locator('main button', { hasText: 'Generate 2 images' }).click()
+    for (let i = 0; i < 100 && net.held.length < 1; i++) await sleep(50)
+    const token = (await gisState(p)).granted[0]
+    const other = await context.newPage()
+    await other.goto(ORIGIN + '/')
+    await other.waitForSelector('aside')
+    await other.locator('aside input[aria-label="Google Cloud project ID"]').fill('other-project-9')
+    await other.locator('aside input[aria-label="OAuth client ID"]').fill('777-other.apps.googleusercontent.com')
+    await sleep(400)
+    const during = { project: await p.locator('aside input[aria-label="Google Cloud project ID"]').inputValue(), revoked: (await gisState(p)).revoked.length, state: (await stateOf(p)).status }
+    net.held.splice(0).forEach((release) => release())
+    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 })
+    const bar = await barText(p)
+    const projects = net.vertex.map((c) => c.url.split('/projects/')[1].split('/')[0])
+    check('settings changed in another tab do not reach into a run under way here: every request of the run goes to the project it started with, on the sign-in it started with', net.vertex.length === 2 && projects.every((name) => name === PROJECT) && net.vertex.every((c) => bearer(c) === token) && during.project === PROJECT && during.revoked === 0 && during.state === 'signed-in' && /All 2 images are ready/.test(bar), `${projects.join(', ')} · ${short(bar, 60)}`)
+    await p.waitForFunction(() => document.querySelector('aside input[aria-label="Google Cloud project ID"]').value === 'other-project-9', null, { timeout: 5000 }).catch(() => undefined)
+    await p.waitForSelector('aside [data-vertex-state="signed-out"]', { timeout: 5000 }).catch(() => undefined)
+    const after = { project: await p.locator('aside input[aria-label="Google Cloud project ID"]').inputValue(), revoked: (await gisState(p)).revoked, state: (await stateOf(p)).status }
+    check('… and when the run has ended this tab takes the change over: the new project shows, and the sign-in made with the old client ID is given back', after.project === 'other-project-9' && after.revoked.includes(token) && after.state === 'signed-out', `${after.project} · ${after.state}`)
+    await other.close()
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // Google's window is left open for longer than 20 seconds, and then closed
+    const { p, net, errors, context } = await open(browser, helper, pictures, { gis: { mode: 'closed', delay: 22000 } })
+    await generateButton(p).click()
+    await sleep(21000)
+    const waiting = await stateOf(p)
+    await p.waitForSelector('aside [data-vertex-state="needed"]', { timeout: 8000 }).catch(() => undefined)
+    const closed = await stateOf(p)
+    const text = await banner(p).innerText().catch(() => '(no banner)')
+    check('a sign-in window closed after more than 20 seconds is still noticed: the panel stops saying “Signing in” and says the window was closed, the banner asks for the click', waiting.status === 'signing-in' && closed.status === 'needed' && /closed before it finished/.test(closed.text) && /setup guide/.test(closed.text) && /Sign in with Google to carry on/.test(text) && net.vertex.length === 0, `${closed.text.slice(0, 70)} · ${short(text, 50)}`)
+    let endedBefore = await p.evaluate(() => window.__ended)
+    await p.locator('main button', { hasText: /^Stop$/ }).click()
+    await p.waitForFunction((before) => window.__ended > before, endedBefore)
+
+    // … or never answered at all, and the run is stopped
+    await setGis(p, { mode: 'hang' })
+    await generateButton(p).click()
+    await sleep(21000)
+    const hung = await stateOf(p)
+    endedBefore = await p.evaluate(() => window.__ended)
+    await p.locator('main button', { hasText: /^Stop$/ }).click()
+    await p.waitForFunction((before) => window.__ended > before, endedBefore)
+    await sleep(200)
+    const stopped = await stateOf(p)
+    check('Stop while waiting for a window that never answered: the panel does not go on saying “Signing in”', hung.status === 'signing-in' && /has not answered yet/.test(hung.text) && stopped.status === 'signed-out' && (await banner(p).count()) === 0, `${hung.text.slice(0, 40)} → ${stopped.text.slice(0, 40)}`)
+
+    // A token that arrives after "Gemini API key" was chosen is given straight back
+    await setGis(p, { mode: 'grant', delay: 2500 })
+    await signInButton(p).click()
+    await sleep(400)
+    await chip(p, 'Gemini API key').click()
+    await sleep(3200)
+    const gis = await gisState(p)
+    await chip(p, 'Vertex AI \\(Google Cloud\\)').click()
+    await p.waitForSelector('aside [data-vertex-state]')
+    const back = await stateOf(p)
+    check('a token that arrives after the access was switched to “Gemini API key” is not kept: it is given back to Google, and the panel says “Not signed in”', gis.granted.length === 1 && gis.revoked.includes(gis.granted[0]) && back.status === 'signed-out', `${gis.granted.length} granted, ${gis.revoked.length} revoked · ${back.text.slice(0, 40)}`)
+    // … and so is one that arrives after "Sign out" — while a sign-in that merely took long still counts (4c)
+    await signInButton(p).click()
+    await sleep(300)
+    await p.locator('aside input[aria-label="OAuth client ID"]').fill('555-new.apps.googleusercontent.com')
+    await sleep(3200)
+    const late = await gisState(p)
+    check('… likewise a token from a window opened for a client ID that has been changed since', late.granted.length === 2 && late.revoked.includes(late.granted[1]) && (await stateOf(p)).status !== 'signed-in', `${late.revoked.length} revoked · ${(await stateOf(p)).text.slice(0, 40)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -867,7 +950,10 @@ const image = (call) => config(call).imageConfig || {}
     check('… with Google’s own words, support code included, behind it (as the tooltip)', /Generation blocked: IMAGE_SAFETY — Google’s people filter: children are not allowed for this request or project\. Google said: Unable to show the generated image\. Support codes: 17301594/.test(title), short(title, 220))
     net.script.push({ block: 'PROHIBITED_CONTENT', said: 'The prompt could not be submitted. Support codes: 29310472' }, { finish: 'IMAGE_SAFETY', said: 'Support codes: 64151117' })
     bar = await run(p)
-    check('the filters for prominent people are named likewise (here: a blocked prompt, then a blocked picture)', /the last try turned down by Google’s people filter \(a prominent person or a child was recognised\)/.test(bar), short(bar, 200))
+    check('the filters for prominent people are named likewise (here: a blocked prompt, then a blocked picture)', /the last try turned down by Google’s people filter \(a prominent person or a child was recognised\)/.test(bar) && /Google’s approval/.test(bar), short(bar, 200))
+    net.script.push({ finish: 'OTHER', said: 'Unable to show the generated image. Support codes: 15236754' }, { finish: 'NO_IMAGE', said: 'Support codes: 15236754, 63429089' })
+    bar = await run(p)
+    check('Google’s words are kept whatever it calls the ending (OTHER, NO_IMAGE); for the prominent-people filter alone nothing is said about children, and other filters in the same answer are mentioned', /the last try turned down by Google’s people filter \(a prominent person was recognised — among other filters\)/.test(bar) && /See “People” and “Prominent people”/.test(bar) && !/children|approval/.test(bar), short(bar, 240))
     net.script.push({ finish: 'IMAGE_SAFETY', said: 'Unable to show the generated image. Support codes: 56562880' }, { finish: 'IMAGE_SAFETY' })
     bar = await run(p)
     check('any other refusal reads as before, with the usual advice', /Hit the try limit with 0 of 1 — the last try turned down by the safety filter\. Raise “Max attempts” or soften the prompt/.test(bar) && !/People/.test(bar), short(bar, 200))
@@ -900,7 +986,7 @@ const image = (call) => config(call).imageConfig || {}
     await p.clock.runFor(61000).catch(() => undefined)
     await p.clock.resume().catch(() => undefined)
     bar = await ending
-    check('a 4K run that gives up on 503s says what that may be, and what to do', net.vertex.length === sent + 7 && /Giving up after repeated errors \(Server error \(503\) — Google may not have had the 4K picture ready in time: try again, or 2K\)/.test(bar), short(bar, 200))
+    check('a 4K run that gives up on 503s says what that may be, and what to do', net.vertex.length === sent + 7 && /Giving up after repeated errors \(Server error \(503\) — Google may not have had the 4K picture ready in time \(2K is quicker\)\)/.test(bar), short(bar, 200))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }

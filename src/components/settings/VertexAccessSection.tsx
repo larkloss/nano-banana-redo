@@ -10,6 +10,10 @@ interface Props {
 
 const LANES = [1, 2, 3] as const
 
+// A project ID (small letters, digits, hyphens; older ones with a domain in
+// front, "example.com:my-project") or a project number
+const PROJECT_ID = /^(?:\d+|(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]{4,28}[a-z0-9])$/
+
 const INPUT =
   'w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 ' +
   'outline-none focus:border-blue-500 disabled:opacity-50'
@@ -20,6 +24,8 @@ const INPUT =
 export function VertexAccessSection({ access, disabled }: Props) {
   const hosted = canSignIn()
   const ready = hosted && Boolean(access.clientId)
+  // (the hints under the two boxes wait until the box is left: no flicker while typing)
+  const [typingIn, setTypingIn] = useState<'project' | 'client' | null>(null)
   // Google's script is fetched once Vertex AI is set up here, so that the
   // sign-in window can open right on the click
   useEffect(() => {
@@ -38,9 +44,11 @@ export function VertexAccessSection({ access, disabled }: Props) {
           autoComplete="off"
           spellCheck={false}
           aria-label="Google Cloud project ID"
+          onFocus={() => setTypingIn('project')}
+          onBlur={() => setTypingIn(null)}
           className={INPUT}
         />
-        {access.projectId && !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(access.projectId) && !/^\d+$/.test(access.projectId) && (
+        {typingIn !== 'project' && access.projectId && !PROJECT_ID.test(access.projectId) && (
           <p data-vertex-hint="project" className="mt-1 text-[10px] text-amber-400/90">
             This does not look like a project ID (small letters, digits and hyphens, like my-project-123) — the
             console shows it next to the project’s name.
@@ -57,11 +65,14 @@ export function VertexAccessSection({ access, disabled }: Props) {
           autoComplete="off"
           spellCheck={false}
           aria-label="OAuth client ID"
+          onFocus={() => setTypingIn('client')}
+          onBlur={() => setTypingIn(null)}
           className={INPUT}
         />
-        {access.clientId && !/\.apps\.googleusercontent\.com$/.test(access.clientId) && (
+        {typingIn !== 'client' && access.clientId && !/\.apps\.googleusercontent\.com$/.test(access.clientId) && (
           <p data-vertex-hint="client" className="mt-1 text-[10px] text-amber-400/90">
-            A client ID ends in .apps.googleusercontent.com — this may be the client secret, which is not needed.
+            A client ID ends in .apps.googleusercontent.com.
+            {access.clientId.startsWith('GOCSPX-') ? ' This looks like the client secret, which is not needed.' : ''}
           </p>
         )}
       </Field>
@@ -254,7 +265,7 @@ function SetupGuide({ hosted }: { hosted: boolean }) {
       <ul data-vertex-window-errors className="mt-1 list-disc space-y-1 pl-4 leading-snug">
         <li>
           <code className="text-zinc-300">origin_mismatch</code> — this page’s address is not among the client’s
-          authorised JavaScript origins (step 3; a change there can take a few minutes).
+          authorised JavaScript origins (step 3; a change there can take a few minutes, sometimes longer).
         </li>
         <li>
           <code className="text-zinc-300">invalid_client</code> — the OAuth client ID above is not right.

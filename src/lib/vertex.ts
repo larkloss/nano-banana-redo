@@ -6,6 +6,7 @@ import {
   type GenerateCaller,
   type Part,
 } from './gemini'
+import { jsonText } from './errors'
 import { getModel } from './models'
 import { getGoogleAccess } from './googleAccess'
 import { dropToken, getAccessToken } from './vertexAuth'
@@ -49,7 +50,7 @@ interface ApiResponse {
   candidates?: { content?: { parts?: ApiPart[] }; finishReason?: string; finishMessage?: string }[]
   promptFeedback?: { blockReason?: string; blockReasonMessage?: string }
   // (a stream can end in an error of its own)
-  error?: { code?: number; message?: string }
+  error?: { code?: number; message?: string; status?: string }
 }
 
 // What a model turned out not to take, for as long as this page is open:
@@ -97,9 +98,13 @@ const PEOPLE_FILTERS: [RegExp, string][] = [
 export function refusalDetail(said: string | undefined): string | undefined {
   const text = said?.replace(/\s+/g, ' ').trim()
   if (!text) return undefined
-  const filter = PEOPLE_FILTERS.find(([code]) => code.test(text))
+  const filters = PEOPLE_FILTERS.filter(([code]) => code.test(text)).map(([, what]) => what)
+  // (support codes are eight digits; any that are not a people filter's)
+  const others = (text.match(/\b\d{8}\b/g) ?? []).some((code) => !PEOPLE_FILTERS.some(([known]) => known.test(code)))
   const short = text.length > 200 ? `${text.slice(0, 200)}…` : text
-  return filter ? `Google’s people filter: ${filter[1]}. Google said: ${short}` : `Google said: ${short}`
+  return filters.length > 0
+    ? `Google’s people filter: ${filters.join('; ')}${others ? ' — among other filters' : ''}. Google said: ${short}`
+    : `Google said: ${short}`
 }
 
 // An answer as it arrives: one JSON object — or, from a streamed request, a
@@ -199,28 +204,30 @@ export async function vertexGenerate(
     }
     return response
   }
-  const fail = (status: number, text: string): never => {
-    const explained = explain(status, text, projectId, name)
+  const fail = (status: number, text: string, sent = ''): never => {
+    const blocked = sent.includes('"prominentPeople":"BLOCK_PROMINENT_PEOPLE"')
+    const explained = explain(status, text, projectId, name, blocked)
     // (a 4K picture that Google did not get ready in time: said with the give-up)
     const hint =
-      status >= 500 && options.stream ? 'Google may not have had the 4K picture ready in time: try again, or 2K' : ''
+      status >= 500 && options.stream ? 'Google may not have had the 4K picture ready in time (2K is quicker)' : ''
     throw Object.assign(new Error(text || `HTTP ${status}`), { status, explained, ...(hint ? { hint } : {}) })
   }
 
   let payload = without(body, leftOut.get(name))
   let response = await send(payload)
   // (at most once per field there is to leave out)
+  const fields = new Set(leftOut.get(name))
   for (let round = 0; round < 2 && response.status === 400; round++) {
     const text = (await response.text().catch(() => '')).trim()
     const field = refusedField(text, payload)
-    if (!field) fail(400, text)
-    const fields = new Set(leftOut.get(name)).add(field!)
+    if (!field) fail(400, text, payload)
+    fields.add(field!)
     payload = without(payload, fields)
     response = await send(payload)
-    // (went through without it: that field was why)
-    if (response.ok) leftOut.set(name, fields)
+    // (went through without them: those fields were why)
+    if (response.ok) leftOut.set(name, new Set(fields))
   }
-  if (!response.ok) fail(response.status, (await response.text().catch(() => '')).trim())
+  if (!response.ok) fail(response.status, (await response.text().catch(() => '')).trim(), payload)
 
   let answer: ApiResponse
   try {
@@ -231,7 +238,6 @@ export async function vertexGenerate(
     if (err instanceof TypeError) throw err
     return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
   }
-  if (answer.error) fail(answer.error.code ?? 500, JSON.stringify({ error: answer.error }))
   const candidate = answer.candidates?.[0]
   // The model's thinking arrives as parts of its own (Gemini 3 Pro Image
   // even sends the pictures it tried on the way): not results
@@ -245,6 +251,15 @@ export async function vertexGenerate(
     .filter((part) => typeof part.text === 'string')
     .map((part) => part.text)
     .join(' ')
+  // A stream can end in an error of its own. (If the picture had arrived
+  // whole before it, the picture is kept.)
+  if (answer.error && images.length === 0) {
+    fail(streamStatus(answer.error), JSON.stringify({ error: answer.error }), payload)
+  }
+  // … or simply stop, with neither a picture nor a word on why
+  if (options.stream && images.length === 0 && !candidate?.finishReason && !answer.promptFeedback?.blockReason) {
+    return { images: [], finishReason: 'STOP', text: 'the answer was cut off' }
+  }
   return {
     images,
     blockReason: answer.promptFeedback?.blockReason,
@@ -252,6 +267,20 @@ export async function vertexGenerate(
     detail: refusalDetail(candidate?.finishMessage ?? answer.promptFeedback?.blockReasonMessage),
     text: text || undefined,
   }
+}
+
+// The HTTP status an error inside a stream stands for: its code where that
+// is one, otherwise what its name says ("try again" for the ones that pass)
+function streamStatus(error: { code?: unknown; status?: unknown }): number {
+  const code = Number(error.code)
+  if (Number.isInteger(code) && code >= 400 && code <= 599) return code
+  const name = typeof error.status === 'string' ? error.status : ''
+  if (name === 'RESOURCE_EXHAUSTED') return 429
+  if (name === 'INVALID_ARGUMENT' || name === 'FAILED_PRECONDITION') return 400
+  if (name === 'UNAUTHENTICATED') return 401
+  if (name === 'PERMISSION_DENIED') return 403
+  if (name === 'NOT_FOUND') return 404
+  return name === 'UNAVAILABLE' || name === 'DEADLINE_EXCEEDED' ? 503 : 500
 }
 
 // A signal that is aborted when either of two is
@@ -270,7 +299,7 @@ function either(a: AbortSignal, b: AbortSignal | undefined): AbortSignal {
 // What the API itself said, out of its JSON
 function apiMessage(text: string): string {
   const found = /"message"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)
-  const message = found ? found[1].replace(/\\n/g, ' ').replace(/\\(.)/g, '$1') : text
+  const message = found ? jsonText(found[1]) : text
   return message.length > 240 ? `${message.slice(0, 240)}…` : message
 }
 
@@ -280,7 +309,14 @@ function apiMessage(text: string): string {
 // Google has renamed things in its console more than once; the names that
 // stay are the service's (aiplatform.googleapis.com) and the role's
 // (roles/aiplatform.user), so those are said too.
-function explain(status: number, text: string, projectId: string, model: string): string | undefined {
+function explain(
+  status: number,
+  text: string,
+  projectId: string,
+  model: string,
+  // The refused request said "Prominent people: Blocked"
+  blocked: boolean,
+): string | undefined {
   const said = apiMessage(text)
   const google = said ? ` Google said: ${said}` : ''
   if (status === 400 && /person.?generation/i.test(text)) {
@@ -289,7 +325,7 @@ function explain(status: number, text: string, projectId: string, model: string)
       `(Picture → People).${google}`
     )
   }
-  if (status === 400 && /prominent.?people/i.test(text)) {
+  if (status === 400 && blocked && /prominent.?people/i.test(text)) {
     return (
       'Google did not accept “Prominent people: Blocked” for this model — only “Allowed” can be used with it ' +
       `(settings panel, Picture → Prominent people).${google}`
@@ -322,7 +358,8 @@ function explain(status: number, text: string, projectId: string, model: string)
     return (
       `This Google account may not use Vertex AI in the project “${projectId}”. Give it the role ` +
       'roles/aiplatform.user (shown as “Agent Platform User”, formerly “Vertex AI User”; IAM & Admin → IAM in ' +
-      `the Google Cloud console) — or check that the Project ID is right.${google}`
+      'the Google Cloud console) and, unless it owns the project, “Service Usage Consumer” — or check that the ' +
+      `Project ID is right.${google}`
     )
   }
   if (status === 404) {
