@@ -17,6 +17,8 @@ import { cropFromFrame, frameForModel, frameTo, learnShape, marksInFrame, type F
 import type { PaintStroke } from '../lib/paint'
 import type { PaintEditInfo } from '../lib/paintEdit'
 import { createPaintEditor, makePaintCaller } from '../lib/paintEditClient'
+import { getGoogleAccess, holdGoogleAccess, routeFor } from '../lib/googleAccess'
+import { peopleConfig } from '../lib/vertex'
 
 // One picture's edit history. Version 0 is the picture the chain started
 // from; every successful edit adds a version, and any version can be the
@@ -193,18 +195,25 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         }))
 
       const model = getModel(turn.modelId)
-      const storedKeys = loadApiKeys(model.provider).filter(Boolean)
-      const keys = storedKeys.length > 0 ? storedKeys : isMockMode() ? ['mock'] : []
-      if (keys.length === 0) {
+      // With API keys, or (Google's models, when chosen) through Vertex AI
+      const route = routeFor(
+        turn.modelId,
+        getGoogleAccess(),
+        loadApiKeys(model.provider).filter(Boolean),
+        isMockMode(),
+      )
+      if (route.via === 'none') {
         patchSession(sessionId, (s) => ({
           ...s,
           turns: [
             ...s.turns.filter((t) => t.id !== turn.id),
-            { ...turn, status: 'error', errorMessage: missingKeyMessage(model.provider) },
+            { ...turn, status: 'error', errorMessage: route.problem ?? missingKeyMessage(model.provider) },
           ],
         }))
         return
       }
+      const keys = route.keys
+      const vertex = route.via === 'vertex'
 
       // The picture being edited always goes first; reference photos ride
       // along behind it when asked for, within the provider's source limit
@@ -214,6 +223,9 @@ export function useEditStudio({ settings, references, onResult }: Options) {
 
       busyRef.current = true
       cancelledRef.current = false
+      // (the edit keeps the project and sign-in it starts with, whatever
+      // another tab changes meanwhile — from before its pictures are read)
+      const releaseAccess = vertex ? holdGoogleAccess() : null
       setPreparing(true)
       patchSession(sessionId, (s) => ({ ...s, turns: [...s.turns.filter((t) => t.id !== turn.id), turn] }))
       setRunningTurn({ sessionId, turnId: turn.id })
@@ -293,11 +305,17 @@ export function useEditStudio({ settings, references, onResult }: Options) {
               deliver(image, info ? { paint: { areaUrl: URL.createObjectURL(editor.prepared.tint), info } } : null)
             },
             {
+              vertex,
               wrapCaller: (caller) =>
                 makePaintCaller(
                   caller,
                   editor,
-                  { modelId: turn.modelId, instruction: turn.prompt, thinkingLevel: settings.thinkingLevel },
+                  {
+                    modelId: turn.modelId,
+                    instruction: turn.prompt,
+                    thinkingLevel: settings.thinkingLevel,
+                    ...(vertex ? { vertex: { people: peopleConfig(settings) } } : {}),
+                  },
                   isMockMode(),
                 ),
             },
@@ -428,6 +446,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
           },
           {
             singleSourcePrompt: request.singleSourcePrompt,
+            vertex,
             wrapCaller: localJob ? (caller) => makeLocalEditCaller(caller, localJob, framing) : undefined,
           },
         )
@@ -450,6 +469,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         else finishTurn({ status: 'error', errorMessage: err instanceof Error ? err.message : String(err) })
       } finally {
         if (job) job.release()
+        releaseAccess?.()
         busyRef.current = false
         setPreparing(false)
         setRunningTurn(null)

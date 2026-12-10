@@ -17,14 +17,28 @@ export function classifyResponse(parsed: ParsedResponse): AttemptOutcome {
     return { kind: 'success', images: parsed.images }
   }
   if (parsed.blockReason && parsed.blockReason !== 'BLOCKED_REASON_UNSPECIFIED') {
-    return { kind: 'moderation', reason: `Prompt blocked: ${parsed.blockReason}` }
+    return { kind: 'moderation', reason: `Prompt blocked: ${parsed.blockReason}${said(parsed)}` }
   }
   if (parsed.finishReason && MODERATION_FINISH_REASONS.has(parsed.finishReason)) {
-    return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason}` }
+    return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason}${said(parsed)}` }
+  }
+  // No picture, and the provider's own words about it: a refusal by another
+  // name (Google also ends such answers with OTHER or NO_IMAGE) — unless the
+  // answer ended for a reason that is none (it ran out of room, say) and the
+  // words name no filter: then they are passed on as what they are
+  const refusal =
+    Boolean(parsed.detail) &&
+    (!parsed.finishReason || !NOT_A_REFUSAL.has(parsed.finishReason) || /people filter/.test(parsed.detail!))
+  if (refusal) {
+    return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason ?? 'no picture'}${said(parsed)}` }
   }
   const detail = parsed.text ? ` ("${truncate(parsed.text, 80)}")` : ''
-  return { kind: 'empty', reason: `No image in response${detail}` }
+  return { kind: 'empty', reason: `No image in response${detail}${said(parsed)}` }
 }
+
+const NOT_A_REFUSAL = new Set(['STOP', 'MAX_TOKENS', 'MALFORMED_FUNCTION_CALL'])
+
+const said = (parsed: ParsedResponse) => (parsed.detail ? ` — ${truncate(parsed.detail, 320)}` : '')
 
 // Some providers report a blocked generation as an HTTP error rather than a
 // finish reason (xAI answers 400 with {"code":"imagine:content-moderated"}).
@@ -45,6 +59,11 @@ export function classifyError(err: unknown): AttemptOutcome {
   const message = err instanceof Error ? err.message : String(err)
   const status = extractStatus(err, message)
 
+  // A refusal whose cause the caller knew (vertex.ts): said as that, with
+  // what to do about it — nothing a second try would change
+  const explained = (err as { explained?: unknown } | null)?.explained
+  if (typeof explained === 'string' && explained) return { kind: 'fatal', message: explained }
+
   if (isModerationMessage(message)) {
     // Providers that embed JSON get their own text pulled out; a caller that
     // already wrote a readable sentence (openai.ts) is shown as-is
@@ -53,8 +72,14 @@ export function classifyError(err: unknown): AttemptOutcome {
   if (status === 429) {
     return { kind: 'transient', reason: 'Rate limited (429)', retryDelayMs: extractRetryDelayMs(message) }
   }
-  if (status !== null && status >= 500) {
+  // (Google's "aborted", "cancelled" and "timed out": try again, it says)
+  if (status === 408 || status === 409 || status === 499) {
     return { kind: 'transient', reason: `Server error (${status})` }
+  }
+  if (status !== null && status >= 500) {
+    // (what the caller knows about it, said if the run gives up over it)
+    const hint = (err as { hint?: unknown } | null)?.hint
+    return { kind: 'transient', reason: `Server error (${status})${typeof hint === 'string' && hint ? ` — ${hint}` : ''}` }
   }
   if (status === 400 || status === 401 || status === 403 || status === 404) {
     return { kind: 'fatal', message: fatalHint(status, message) }
@@ -63,14 +88,17 @@ export function classifyError(err: unknown): AttemptOutcome {
   if (err instanceof TypeError || /fetch|network|ECONN/i.test(message)) {
     return { kind: 'transient', reason: 'Network error' }
   }
-  return { kind: 'fatal', message: truncate(message, 300) }
+  return { kind: 'fatal', message: truncate(extractApiMessage(message) ?? message, 300) }
 }
 
 function isAbortError(err: unknown): boolean {
-  return (
-    (err instanceof DOMException && err.name === 'AbortError') ||
-    (err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message)))
-  )
+  if (err instanceof DOMException && err.name === 'AbortError') return true
+  if (!(err instanceof Error)) return false
+  if (err.name === 'AbortError') return true
+  // An answer from the API (it has an HTTP status) is no Stop, whatever its
+  // text says — "the operation was aborted" is one of Google's own errors
+  if (typeof (err as { status?: unknown }).status === 'number') return false
+  return /abort/i.test(err.message)
 }
 
 function extractStatus(err: unknown, message: string): number | null {
@@ -94,9 +122,22 @@ function fatalHint(status: number, message: string): string {
 }
 
 function extractApiMessage(message: string): string | null {
-  // Gemini nests the text under "message"; xAI puts it in "error"
-  const m = message.match(/"message"\s*:\s*"([^"]+)"/) ?? message.match(/"error"\s*:\s*"([^"]+)"/)
-  return m ? m[1] : null
+  // Gemini nests the text under "message"; xAI puts it in "error". The text
+  // is a JSON string: a quotation mark inside it is written \" and is not
+  // its end
+  const m =
+    message.match(/"message"\s*:\s*"((?:[^"\\]|\\.)+)"/) ?? message.match(/"error"\s*:\s*"((?:[^"\\]|\\.)+)"/)
+  return m ? jsonText(m[1]) : null
+}
+
+// The inside of a JSON string as the text it stands for (\" \u003d \n …),
+// on one line
+export function jsonText(inside: string): string {
+  try {
+    return (JSON.parse(`"${inside}"`) as string).replace(/\s+/g, ' ')
+  } catch {
+    return inside.replace(/\\n/g, ' ').replace(/\\(.)/g, '$1')
+  }
 }
 
 function truncate(s: string, max: number): string {

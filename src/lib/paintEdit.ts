@@ -59,6 +59,8 @@ export interface PaintJob {
   mask: Uint8Array
   // The box around its white pixels, in pixels of the mask
   inked: PixelRect
+  // The part that is sent has see-through pixels, and went laid on white
+  flattened: boolean
 }
 
 // What is sent: the image the model edits and the black-and-white mask of
@@ -70,6 +72,9 @@ export interface PaintSend {
   height: number
   base: Blob
   mask: Blob
+  // The part that is sent has see-through pixels: the model only takes a
+  // picture without any, so `base` is that part laid on white
+  flattened: boolean
 }
 
 // … and the small pictures that show the painted area
@@ -100,6 +105,12 @@ export interface PaintEditInfo {
   insideChange: number
   // Width of the blend at the paint's edge, in picture pixels
   feather: number
+  // The picture is see-through in the part that was sent: the model saw it
+  // on white, and the painted part of the result is solid
+  flattened: boolean
+  // The answer came as a JPEG (a lossless one is what is asked for): the
+  // painted part carries its compression
+  jpeg?: boolean
 }
 
 export type PaintComposite =
@@ -152,10 +163,10 @@ async function planned(
   const plan = planPaintEdit(width, height, painted, modelShapes)
   if ('problem' in plan) throw new Error(plan.problem)
   const mask = await renderMask(strokes, width, height, plan)
-  const base = await renderBase(held, bitmap, plan)
+  const { base, flattened } = await renderBase(held, bitmap, plan)
   return {
-    job: { source: bitmap, held, width, height, strokes, plan, mask: mask.white, inked: mask.inked },
-    sent: { plan, width, height, base, mask: mask.blob },
+    job: { source: bitmap, held, width, height, strokes, plan, mask: mask.white, inked: mask.inked, flattened },
+    sent: { plan, width, height, base, mask: mask.blob, flattened },
   }
 }
 
@@ -209,9 +220,10 @@ async function renderMask(
 }
 
 // The part of the picture a plan sends, drawn at the size it is sent at
-function drawBase(bitmap: ImageBitmap, plan: PaintPlan): OffscreenCanvas {
+// (`read`: its pixels are going to be looked at)
+function drawBase(bitmap: ImageBitmap, plan: PaintPlan, read = false): OffscreenCanvas {
   const canvas = new OffscreenCanvas(plan.sendWidth, plan.sendHeight)
-  const ctx = canvas.getContext('2d')!
+  const ctx = canvas.getContext('2d', read ? { willReadFrequently: true } : undefined)!
   const exact = plan.sendWidth === plan.width && plan.sendHeight === plan.height
   ctx.imageSmoothingEnabled = !exact
   ctx.imageSmoothingQuality = 'high'
@@ -219,17 +231,50 @@ function drawBase(bitmap: ImageBitmap, plan: PaintPlan): OffscreenCanvas {
   return canvas
 }
 
+// Whether anything on a canvas is see-through, however faintly (read a
+// strip at a time: the whole of a large canvas need not be held twice)
+function hasClearPixels(canvas: OffscreenCanvas): boolean {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+  const STRIP = 256
+  for (let y = 0; y < canvas.height; y += STRIP) {
+    const data = ctx.getImageData(0, y, canvas.width, Math.min(STRIP, canvas.height - y)).data
+    for (let i = 3; i < data.length; i += 4) if (data[i] < 255) return true
+  }
+  return false
+}
+
 // The image the model edits. A whole picture goes as the bytes it is held
-// in; a part of one is cut out losslessly.
-async function renderBase(held: Blob, bitmap: ImageBitmap, plan: PaintPlan): Promise<Blob> {
+// in; a part of one is cut out losslessly. The model only edits a picture
+// without see-through pixels (a request with one is rejected), so a part
+// that has any is sent laid on white — the result is still made from the
+// picture itself, and is see-through wherever nothing was painted.
+async function renderBase(
+  held: Blob,
+  bitmap: ImageBitmap,
+  plan: PaintPlan,
+): Promise<{ base: Blob; flattened: boolean }> {
   const asHeld = held.type === 'image/png' || held.type === 'image/jpeg'
-  if (plan.whole && asHeld && held.size <= MAX_BASE_BYTES) return held
-  const canvas = drawBase(bitmap, plan)
+  const sendHeld = plan.whole && asHeld && held.size <= MAX_BASE_BYTES
+  // (a JPEG has no see-through pixels: nothing to look for)
+  if (sendHeld && held.type === 'image/jpeg') return { base: held, flattened: false }
+  const canvas = drawBase(bitmap, plan, true)
+  const flattened = hasClearPixels(canvas)
+  if (sendHeld && !flattened) {
+    discard(canvas)
+    return { base: held, flattened }
+  }
+  if (flattened) {
+    const ctx = canvas.getContext('2d')!
+    ctx.globalCompositeOperation = 'destination-over'
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.globalCompositeOperation = 'source-over'
+  }
   let blob = await canvas.convertToBlob({ type: 'image/png' })
   // (only what the model looks at: the result is made from the original)
   if (blob.size > MAX_BASE_BYTES) blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.95 })
   discard(canvas)
-  return blob
+  return { base: blob, flattened }
 }
 
 async function renderViews(bitmap: ImageBitmap, strokes: PaintStroke[]): Promise<{ tint: Blob; guide: Blob }> {
@@ -322,11 +367,28 @@ export async function composePaintEdit(job: PaintJob, answer: Blob): Promise<Pai
       // (outside the paint nothing is written at all)
       if (a <= 0) continue
       const j = p * 4
-      for (let c = 0; c < 4; c++) {
-        const was = to[j + c]
-        const now = a >= 1 ? from[j + c] : Math.round(was + (from[j + c] - was) * a)
-        if (c < 3) changed += Math.abs(now - was)
-        to[j + c] = now
+      const wasSolid = to[j + 3]
+      const nowSolid = from[j + 3]
+      if (a >= 1 || (wasSolid === 255 && nowSolid === 255)) {
+        for (let c = 0; c < 4; c++) {
+          const was = to[j + c]
+          const now = a >= 1 ? from[j + c] : Math.round(was + (from[j + c] - was) * a)
+          if (c < 3) changed += Math.abs(now - was)
+          to[j + c] = now
+        }
+      } else {
+        // At the paint's edge of a see-through picture: each side counts for
+        // as much as it is solid, so the colour stored under a clear pixel
+        // (which is never seen) does not darken the edge
+        const solid = wasSolid + (nowSolid - wasSolid) * a
+        for (let c = 0; c < 3; c++) {
+          const was = to[j + c]
+          const now =
+            solid > 0 ? Math.round((was * wasSolid * (1 - a) + from[j + c] * nowSolid * a) / solid) : was
+          changed += Math.abs(now - was)
+          to[j + c] = now
+        }
+        to[j + 3] = Math.round(solid)
       }
       count++
     }
@@ -347,6 +409,8 @@ export async function composePaintEdit(job: PaintJob, answer: Blob): Promise<Pai
         outsideMean: outside.mean,
         insideChange: count > 0 ? changed / (count * 3) : 0,
         feather,
+        flattened: job.flattened,
+        jpeg: answer.type === 'image/jpeg',
       },
     }
   } finally {

@@ -4,7 +4,7 @@ import { studioReferenceSlots } from '../../hooks/useEditStudio'
 import type { EditRequest, EditSession, EditTurn, EditVersion } from '../../hooks/useEditStudio'
 import { MODELS, PROVIDER_LABELS, PROVIDER_ORDER, THINKING_LABELS, getModel } from '../../lib/models'
 import { downloadImage, saveFormat, sourceLabel } from '../../lib/imageUtils'
-import { friendlyReason } from '../../lib/friendly'
+import { friendlyReason, isPeopleFilter } from '../../lib/friendly'
 import { MAX_MARKS, markColor, summarizeEdit, type EditMark } from '../../lib/annotate'
 import { mentionedNumbers } from '../../lib/mentions'
 import type { Touch } from '../../lib/localEdit'
@@ -21,6 +21,7 @@ import {
   type PaintStroke,
 } from '../../lib/paint'
 import { paintsInModelShapes } from '../../lib/paintEditClient'
+import { goesThroughVertex, useGoogleAccess } from '../../lib/googleAccess'
 import { MarkedImage, type FoundBox } from './MarkedImage'
 import { PreviewImage } from '../common/PreviewImage'
 import { LocatorModelPicker } from './LocatorModelPicker'
@@ -58,6 +59,12 @@ const TOUCH_SIZES = [
   { label: 'L', r: 0.12 },
 ]
 const NO_MARKS: EditMark[] = []
+// The "People" setting, as said in a line
+const PEOPLE_WORDS: Record<Settings['vertexPeople'], string> = {
+  all: 'adults and children',
+  adult: 'adults only',
+  model: 'the model decides',
+}
 const SUGGESTIONS = [
   'Change the background to a sunny park',
   'Make the lighting warmer and softer',
@@ -90,6 +97,9 @@ export function EditStudio({
     getModel(settings.modelId).output === 'image' ? settings.modelId : IMAGE_MODELS[0].id,
   )
   const studioModel = getModel(modelId)
+  // Edits with this model go through Vertex AI (chosen in the settings
+  // panel): the people settings made there apply here as well
+  const viaVertex = goesThroughVertex(modelId, useGoogleAccess())
   // Held-down views of the stage: the version it came from, the model's own
   // whole picture, or the area that was replaced
   const [peek, setPeek] = useState<null | 'before' | 'whole' | 'area'>(null)
@@ -364,6 +374,21 @@ export function EditStudio({
             </div>
           </div>
           <div className="ml-auto flex items-center gap-2">
+            {viaVertex && (
+              <span
+                data-vertex-note
+                title={
+                  'Edits with this model go through Vertex AI in your Google Cloud project. The people settings of ' +
+                  'the main page apply to every edit here, painted edits included: ' +
+                  `People — ${PEOPLE_WORDS[settings.vertexPeople]}; Prominent people — ` +
+                  `${settings.vertexProminent === 'block' ? 'blocked' : 'allowed'}.`
+                }
+                className="cursor-help rounded-full border border-zinc-700 px-2.5 py-1 text-[10px] text-zinc-400"
+              >
+                Vertex AI · people: {PEOPLE_WORDS[settings.vertexPeople]}
+                {settings.vertexProminent === 'block' ? ', no prominent people' : ', prominent people allowed'}
+              </span>
+            )}
             <label className="text-[11px] text-zinc-500" htmlFor="studio-model">
               Model
             </label>
@@ -1281,7 +1306,11 @@ function statusText(turn: EditTurn, got: number, refusals: number): string {
     case 'cap-reached':
       return `Gave up after ${tries}${got > 0 ? ` with ${got}/${turn.candidates}` : ''} — last one ${
         friendlyReason(turn.lastFailure) ?? 'failed'
-      }. Try rewording the edit, or raise Max attempts.`
+      }. ${
+        isPeopleFilter(turn.lastFailure)
+          ? 'See “People” and “Prominent people” in the settings panel (Picture).'
+          : 'Try rewording the edit, or raise Max attempts.'
+      }`
     case 'stopped':
       return got > 0 ? `Stopped — kept ${got} result${got === 1 ? '' : 's'}.` : 'Stopped.'
     case 'error':
@@ -1362,6 +1391,17 @@ function paintNotes(results: EditVersion[]): string[] {
             'one at a time — keeps it sharp.'
         : `The model’s answer came back smaller than what it was sent (at ${percent(answered)} size), so the ` +
             'painted part is a little softer than the rest.',
+    )
+  }
+  if (painted.some((v) => v.paint!.info.flattened)) {
+    notes.push(
+      'This picture has see-through parts. The model only edits pictures without any, so it was shown this one on ' +
+        'white — and the painted part of the result is solid. Everything else is as see-through as it was.',
+    )
+  }
+  if (painted.some((v) => v.paint!.info.jpeg)) {
+    notes.push(
+      'The model’s answer came as a JPEG — the painted part carries its compression. Everything else is untouched.',
     )
   }
   if (painted.every((v) => v.paint!.info.insideChange < 1)) {

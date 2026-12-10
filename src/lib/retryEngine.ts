@@ -12,6 +12,9 @@ export interface RunParams {
   settings: Settings
   references: ParsedImagePart[]
   singleSourcePrompt?: string
+  // What a lane's messages open with ("Key 2: " when left out). Lanes that
+  // share one identity (Vertex AI) are not told apart: ''.
+  lanePrefix?: (lane: number) => string
 }
 
 type LaneExit = 'done' | 'cap' | 'fatal' | 'stopped'
@@ -30,6 +33,9 @@ export async function runGeneration(
   const { targetCount, attemptsCap } = params.settings
   const shared = { collected: 0, attemptsStarted: 0, attemptsCompleted: 0 }
   const fatalMessages: string[] = []
+  const prefix = params.lanePrefix ?? ((lane: number) => `Key ${lane + 1}: `)
+  // Told to the callers when the last picture is in (GenerateParams.enough)
+  const enough = new AbortController()
 
   const laneEvent = (lane: number, status: LaneStatus, reason?: string, backoffUntil?: number) =>
     onEvent({ type: 'lane', lane, status, reason, backoffUntil })
@@ -41,6 +47,7 @@ export async function runGeneration(
       settings: params.settings,
       references: params.references,
       singleSourcePrompt: params.singleSourcePrompt,
+      enough: enough.signal,
     }
 
     while (true) {
@@ -73,6 +80,7 @@ export async function runGeneration(
             shared.collected += 1
             onEvent({ type: 'image', image, attempt: shared.attemptsCompleted, lane })
           }
+          if (shared.collected >= targetCount) enough.abort()
           onEvent({
             type: 'progress',
             collected: shared.collected,
@@ -99,7 +107,8 @@ export async function runGeneration(
           shared.attemptsStarted -= 1
           consecutiveTransient += 1
           if (consecutiveTransient > MAX_CONSECUTIVE_TRANSIENT) {
-            const message = `Key ${lane + 1}: giving up after repeated errors (${outcome.reason})`
+            const gaveUp = `giving up after repeated errors (${outcome.reason})`
+            const message = prefix(lane) ? prefix(lane) + gaveUp : gaveUp[0].toUpperCase() + gaveUp.slice(1)
             fatalMessages.push(message)
             laneEvent(lane, 'dead', message)
             return 'fatal'
@@ -112,12 +121,19 @@ export async function runGeneration(
           break
         }
         case 'fatal': {
-          const message = `Key ${lane + 1}: ${outcome.message}`
+          const message = `${prefix(lane)}${outcome.message}`
           fatalMessages.push(message)
           laneEvent(lane, 'dead', message)
           return 'fatal'
         }
         case 'aborted':
+          // (not Stop: a request that never went out, because the others
+          // brought the last picture while it waited — no try, lane done)
+          if (!signal.aborted && enough.signal.aborted) {
+            shared.attemptsStarted -= 1
+            laneEvent(lane, 'done')
+            return 'done'
+          }
           return 'stopped'
       }
     }
@@ -135,7 +151,8 @@ export async function runGeneration(
     result,
     collected: shared.collected,
     attempts: shared.attemptsCompleted,
-    errorMessage: result === 'error' ? fatalMessages.join(' · ') || 'No usable API key' : undefined,
+    // (lanes without a name of their own say the same thing once)
+    errorMessage: result === 'error' ? [...new Set(fatalMessages)].join(' · ') || 'No usable API key' : undefined,
   }
 }
 

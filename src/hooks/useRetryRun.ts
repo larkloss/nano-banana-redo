@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react'
 import type { EngineEvent, GeneratedImage, LaneState, ParsedImagePart, RunState, RunSummary, Settings } from '../types'
 import { callGenerate } from '../lib/gemini'
+import { callGenerateVertex } from '../lib/vertex'
 import type { GenerateCaller } from '../lib/gemini'
 import { callGenerateXai } from '../lib/xai'
 import { callGenerateOpenai } from '../lib/openai'
@@ -9,6 +10,7 @@ import { mockCallGenerate, isMockMode } from '../lib/mockGemini'
 import { runGeneration } from '../lib/retryEngine'
 import { processImagePart, processVideoPart } from '../lib/imageUtils'
 import { getModel, getProvider } from '../lib/models'
+import { holdGoogleAccess } from '../lib/googleAccess'
 
 export const IDLE_RUN_STATE: RunState = {
   status: 'idle',
@@ -23,12 +25,14 @@ export const IDLE_RUN_STATE: RunState = {
 
 export type FinishedRun = RunSummary & { lastFailure: string | null }
 
-export function pickCaller(settings: Settings): GenerateCaller {
+// `vertex`: the run goes through Vertex AI (see routeFor in googleAccess.ts)
+export function pickCaller(settings: Settings, vertex = false): GenerateCaller {
   if (isMockMode()) return mockCallGenerate
   const provider = getProvider(settings.modelId)
   if (provider === 'xai') return callGenerateXai
   if (provider === 'openai') return callGenerateOpenai
-  return getModel(settings.modelId).output === 'video' ? callGenerateOmni : callGenerate
+  if (getModel(settings.modelId).output === 'video') return callGenerateOmni
+  return vertex ? callGenerateVertex : callGenerate
 }
 
 // One retry run at a time: the shared auto-retry engine plus the live state
@@ -50,6 +54,9 @@ export function useRetryRun() {
         singleSourcePrompt?: string
         // Post-processes each provider answer (e.g. the local-edit compositor)
         wrapCaller?: (caller: GenerateCaller) => GenerateCaller
+        // The run goes through Vertex AI: `keys` then holds one entry per
+        // request at a time, not API keys
+        vertex?: boolean
       } = {},
     ): Promise<FinishedRun | null> => {
       if (runningRef.current || keys.length === 0) return null
@@ -64,6 +71,7 @@ export function useRetryRun() {
         attempts: 0,
         cap: settings.attemptsCap,
         lanes: keys.map<LaneState>(() => ({ status: 'idle', lastReason: null, backoffUntil: null })),
+        ...(options.vertex ? { laneNoun: 'Request' } : {}),
         lastFailure: null,
         errorMessage: null,
       })
@@ -95,7 +103,9 @@ export function useRetryRun() {
           setRunState((prev) => ({
             ...prev,
             attempts: event.attempts,
-            lastFailure: prev.lanes.length > 1 ? `Key ${event.lane + 1}: ${event.reason}` : event.reason,
+            // (told apart by key; the requests of a Vertex AI run are all alike)
+            lastFailure:
+              prev.lanes.length > 1 && !options.vertex ? `Key ${event.lane + 1}: ${event.reason}` : event.reason,
           }))
         } else if (event.type === 'lane') {
           setRunState((prev) => ({
@@ -114,10 +124,19 @@ export function useRetryRun() {
       }
 
       let summary: RunSummary
+      const caller = pickCaller(settings, options.vertex)
+      // (a run keeps the Vertex AI settings it started with, whatever another tab changes meanwhile)
+      const release = options.vertex ? holdGoogleAccess() : null
       try {
         summary = await runGeneration(
-          options.wrapCaller ? options.wrapCaller(pickCaller(settings)) : pickCaller(settings),
-          { keys, settings, references, singleSourcePrompt: options.singleSourcePrompt },
+          options.wrapCaller ? options.wrapCaller(caller) : caller,
+          {
+            keys,
+            settings,
+            references,
+            singleSourcePrompt: options.singleSourcePrompt,
+            ...(options.vertex ? { lanePrefix: () => '' } : {}),
+          },
           controller.signal,
           onEvent,
         )
@@ -128,6 +147,8 @@ export function useRetryRun() {
           attempts: 0,
           errorMessage: err instanceof Error ? err.message : String(err),
         }
+      } finally {
+        release?.()
       }
       await Promise.all(pending)
       setRunState((prev) => ({

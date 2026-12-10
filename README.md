@@ -72,6 +72,71 @@ npm run dev
   the tab is closed (left-overs are removed the next time the app starts)
 - Settings, prompt, and API key persist across reloads (localStorage)
 
+## Vertex AI access (Google Cloud)
+
+Google's picture models can also be reached through **Vertex AI** in your own Google Cloud
+project instead of with a Gemini API key: choose **Vertex AI (Google Cloud)** under *API keys*
+in the settings panel. Requests then go straight from the browser to Vertex AI, signed in with
+your Google account, and two more settings appear under *Picture* that the Gemini API does not
+have: **People** (adults and children / adults only / let the model decide) and **Prominent
+people** (allowed / blocked). They are sent with every picture request — generations, studio
+edits and painted edits. OpenAI's and xAI's models, "find the object" and the video page are
+not affected; they keep using their keys.
+
+One-time setup (the panel has the same steps, with the address to copy):
+
+1. In the Google Cloud console, pick or create a project with billing and enable the
+   **Vertex AI API** (the console may call it "Gemini platform API"; its fixed name is
+   `aiplatform.googleapis.com`). The project's ID — not its name — goes into the panel.
+2. Give your Google account the role `roles/aiplatform.user` in that project (shown as "Agent
+   Platform User", formerly "Vertex AI User"). A project's owner already has it; anyone else
+   also needs "Service Usage Consumer".
+3. In the same project, under *APIs & Services → Credentials* (the console asks you to set
+   up the consent screen first: any app name, your e-mail), create an **OAuth client ID**
+   of the type *Web application*, with the address of the hosted page as an *Authorised
+   JavaScript origin*. The client ID goes into the panel; no client secret is needed.
+4. The consent screen: with the audience *Internal* (possible when the project belongs to an
+   organisation) nothing more is needed; while it is *External* and in *Testing*, add your
+   Google account as a test user (Google then asks for your consent again every seven days).
+   The first time, Google's window may say "Google hasn't verified this app": choose Continue.
+5. Allow pop-ups for the site, so that a long run can renew the sign-in on its own.
+
+Good to know:
+
+- It only works on the hosted site: Google does not sign in a page opened from disk.
+- If this browser is signed in to more than one Google account, fill in the account's e-mail
+  in the panel: otherwise the hourly renewal stops at "choose an account" and the run waits.
+- If Google's sign-in window shows an error instead of a sign-in, the error names the cause:
+  `origin_mismatch` (the page's address is not among the client's authorised JavaScript
+  origins), `invalid_client` (the client ID is wrong), `access_denied` (the consent screen is
+  in Testing and the account is not a test user), `org_internal` (the audience is Internal
+  and the account is not in the organisation). The panel's guide lists them too.
+- The two people settings are permissions, not exemptions: Google's filters still apply. When
+  Google says which filter turned a picture down (children, prominent people), the page says
+  so. If a model refuses the request over "Prominent people: Allowed" or over the request for
+  a lossless PNG, the page sends it again without that field (leaving the first out means
+  "allowed" as well) and carries on.
+- "Adults and children" may need Google to approve the project for it; if pictures with
+  children keep being refused, that is why.
+- With more than one request at a time, a studio edit and a run for a single picture are sent
+  that many times at once — you get, and pay for, that many results.
+- Not yet tried against Google from the deployed site. If the sign-in window says the origin
+  is not allowed although the address is listed exactly, the first thing to relax is the
+  Worker's `Referrer-Policy: same-origin` header (`worker/index.ts`), to
+  `strict-origin-when-cross-origin`.
+- 4K pictures are asked for as a stream, as Google advises for large pictures; the picture is
+  the same.
+- Google signs a page in for about an hour at a time. The page renews the sign-in in its
+  last minutes, while requests go on with the current one; if the browser holds the sign-in
+  window back until the sign-in has run out, the run pauses and a banner asks for one click —
+  nothing is lost, and Stop still works.
+- Changing the client ID, or choosing "Gemini API key", signs the page out of Google. While
+  a run or a studio edit is under way these settings are locked: it ends on the project and
+  sign-in it started with. Other open tabs of the site follow the settings — a tab in the
+  middle of a run or an edit when that has ended.
+- The project ID and client ID are kept in this browser only and are never synced. The
+  sign-in itself is not stored anywhere: it lives in the tab's memory and goes to Google only.
+
 ## Retry behavior
 
 | Outcome | Counts against the attempts cap | Action |

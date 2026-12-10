@@ -17,14 +17,23 @@ import type { usePromptFileSync } from '../../hooks/usePromptFileSync'
 import { ExpandableTextarea } from '../common/ExpandableTextarea'
 import { CloudSection } from '../cloud/CloudSection'
 import { useCloudStatus } from '../../lib/cloud'
+import { setGoogleAccess, type GoogleAccess } from '../../lib/googleAccess'
+import { VertexAccessSection } from './VertexAccessSection'
 
 interface Props {
   settings: Settings
   onUpdate: (patch: Partial<Settings>) => void
   apiKeys: [string, string, string]
   onApiKeyChange: (index: 0 | 1 | 2, key: string) => void
+  // How Google's models are reached from this browser (keys or Vertex AI)
+  googleAccess: GoogleAccess
+  // The selected model's requests go through Vertex AI
+  viaVertex: boolean
   sync: ReturnType<typeof usePromptFileSync>
   disabled: boolean
+  // A run or a studio edit is under way: how Google's models are reached
+  // stays as it is until it has ended
+  accessLocked: boolean
 }
 
 const SIZES = ['1K', '2K', '4K'] as const
@@ -51,8 +60,29 @@ const OPENAI_SIZE_TIERS = [
   { value: '4k', label: '4K' },
 ] as const
 
-export function RunSettingsPanel({ settings, onUpdate, apiKeys, onApiKeyChange, sync, disabled }: Props) {
+const PEOPLE = [
+  { value: 'all', label: 'Adults and children' },
+  { value: 'adult', label: 'Adults only' },
+  { value: 'model', label: 'Let the model decide' },
+] as const
+const PROMINENT = [
+  { value: 'allow', label: 'Allowed' },
+  { value: 'block', label: 'Blocked' },
+] as const
+
+export function RunSettingsPanel({
+  settings,
+  onUpdate,
+  apiKeys,
+  onApiKeyChange,
+  googleAccess,
+  viaVertex,
+  sync,
+  disabled,
+  accessLocked,
+}: Props) {
   const model = getModel(settings.modelId)
+  const isGemini = model.provider === 'gemini'
   const isXai = model.provider === 'xai'
   const isOpenai = model.provider === 'openai'
   // Non-Gemini providers get a typed-ID escape hatch and account model discovery
@@ -389,6 +419,48 @@ export function RunSettingsPanel({ settings, onUpdate, apiKeys, onApiKeyChange, 
           </Field>
         )}
 
+        {viaVertex && model.output === 'image' && (
+          <>
+            <Field label="People">
+              <div className="grid grid-cols-1 gap-1.5">
+                {PEOPLE.map((choice) => (
+                  <Chip
+                    key={choice.value}
+                    active={settings.vertexPeople === choice.value}
+                    onClick={() => onUpdate({ vertexPeople: choice.value })}
+                    disabled={disabled}
+                    wide
+                  >
+                    {choice.label}
+                  </Chip>
+                ))}
+              </div>
+            </Field>
+            <Field label="Prominent people">
+              <div className="grid grid-cols-2 gap-1.5">
+                {PROMINENT.map((choice) => (
+                  <Chip
+                    key={choice.value}
+                    active={settings.vertexProminent === choice.value}
+                    onClick={() => onUpdate({ vertexProminent: choice.value })}
+                    disabled={disabled}
+                    wide
+                  >
+                    {choice.label}
+                  </Chip>
+                ))}
+              </div>
+              <p className="mt-1 text-[10px] text-zinc-600">
+                Who may be drawn — said to Google with every Vertex AI request, edits in the studio and painted edits
+                included. “People” goes first: where it rules someone out, “Prominent people” does not bring them
+                back. Google’s other safety filters still apply, and refused pictures are retried as always.
+                “Adults and children” may need Google to approve your project for it: if pictures with children
+                keep being refused, that is why.
+              </p>
+            </Field>
+          </>
+        )}
+
         <Field label="Output format" hidden={model.output === 'video'}>
           <div className="grid grid-cols-2 gap-1.5">
             {FORMATS.map((f) => (
@@ -436,15 +508,63 @@ export function RunSettingsPanel({ settings, onUpdate, apiKeys, onApiKeyChange, 
       </Section>
 
       <Section icon="🔑" title="API keys">
-        <ApiKeySection
-          // Remount on provider switch so the inputs show the new key set
-          key={model.provider}
-          apiKeys={apiKeys}
-          onChange={onApiKeyChange}
-          providerName={isXai ? 'xAI API' : isOpenai ? 'OpenAI API' : undefined}
-          placeholder={isXai ? 'xai-…' : isOpenai ? 'sk-…' : undefined}
-          note={isXai ? XAI_KEY_NOTE : isOpenai ? OPENAI_KEY_NOTE : undefined}
-        />
+        {isGemini && (
+          <Field label="Reach Google’s models with">
+            <div className="grid grid-cols-2 gap-1.5">
+              <Chip
+                active={googleAccess.mode === 'key'}
+                onClick={() => setGoogleAccess({ mode: 'key' })}
+                disabled={disabled || accessLocked}
+                wide
+              >
+                Gemini API key
+              </Chip>
+              <Chip
+                active={googleAccess.mode === 'vertex'}
+                onClick={() => setGoogleAccess({ mode: 'vertex' })}
+                disabled={disabled || accessLocked}
+                wide
+              >
+                Vertex AI (Google Cloud)
+              </Chip>
+            </div>
+            {accessLocked && (
+              <p data-access-locked className="mt-1 text-[10px] leading-snug text-zinc-500">
+                Can be changed once the {disabled ? 'run' : 'edit'} under way has ended.
+              </p>
+            )}
+            {googleAccess.mode === 'vertex' && (
+              <p className="mt-1 text-[10px] leading-snug text-zinc-600">
+                The same models in your own Google Cloud project, signed in with Google instead of a key — and
+                with a say in whether people and prominent people may be drawn (under Picture).
+                {!model.vertexId && ` ${model.label} is not offered that way here: it keeps using a Gemini API key.`}
+              </p>
+            )}
+          </Field>
+        )}
+        {isGemini && googleAccess.mode === 'vertex' ? (
+          <>
+            <VertexAccessSection access={googleAccess} disabled={disabled || accessLocked} />
+            <details className="rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+              <summary className="cursor-pointer select-none text-[11px] font-medium text-zinc-300">
+                Gemini API keys — still used by “find the object” and video
+              </summary>
+              <div className="mt-3">
+                <ApiKeySection key="gemini" apiKeys={apiKeys} onChange={onApiKeyChange} />
+              </div>
+            </details>
+          </>
+        ) : (
+          <ApiKeySection
+            // Remount on provider switch so the inputs show the new key set
+            key={model.provider}
+            apiKeys={apiKeys}
+            onChange={onApiKeyChange}
+            providerName={isXai ? 'xAI API' : isOpenai ? 'OpenAI API' : undefined}
+            placeholder={isXai ? 'xai-…' : isOpenai ? 'sk-…' : undefined}
+            note={isXai ? XAI_KEY_NOTE : isOpenai ? OPENAI_KEY_NOTE : undefined}
+          />
+        )}
       </Section>
     </aside>
   )

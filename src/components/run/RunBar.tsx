@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { LaneState, RunState } from '../../types'
-import { friendlyReason } from '../../lib/friendly'
+import { friendlyReason, isChildFilter, isPeopleFilter } from '../../lib/friendly'
 
 interface Props {
   runState: RunState
@@ -55,7 +55,7 @@ export function RunBar({
       {isRunning && runState.lanes.length > 1 && (
         <div className="flex flex-wrap gap-2">
           {runState.lanes.map((laneState, i) => (
-            <LaneChip key={i} index={i} lane={laneState} />
+            <LaneChip key={i} index={i} lane={laneState} noun={runState.laneNoun ?? 'Key'} />
           ))}
         </div>
       )}
@@ -120,9 +120,15 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
       </span>
     ),
     'cap-reached': (
-      <span className="text-amber-400">
-        Hit the try limit with {runState.collected} of {runState.target}. Raise “Max attempts” or soften the
-        prompt, then go again.
+      <span className="text-amber-400" title={runState.lastFailure ?? undefined}>
+        Hit the try limit with {runState.collected} of {runState.target}
+        {runState.lastFailure ? ` — the last try ${friendlyReason(runState.lastFailure)}` : ''}.{' '}
+        {isPeopleFilter(runState.lastFailure)
+          ? 'See “People” and “Prominent people” in the settings panel (Picture)' +
+            (isChildFilter(runState.lastFailure)
+              ? ' — drawing children may also need Google’s approval for the project.'
+              : '.')
+          : 'Raise “Max attempts” or soften the prompt, then go again.'}
       </span>
     ),
     stopped: (
@@ -141,7 +147,7 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
   )
 }
 
-function LaneChip({ index, lane }: { index: number; lane: LaneState }) {
+function LaneChip({ index, lane, noun }: { index: number; lane: LaneState; noun: string }) {
   const style = {
     idle: 'border-zinc-700 text-zinc-500',
     running: 'border-blue-500/40 bg-blue-500/10 text-blue-300',
@@ -152,7 +158,7 @@ function LaneChip({ index, lane }: { index: number; lane: LaneState }) {
 
   return (
     <span className={`rounded-full border px-2.5 py-1 text-[10px] ${style}`} title={lane.lastReason ?? undefined}>
-      Key {index + 1}:{' '}
+      {noun} {index + 1}:{' '}
       {lane.status === 'running' && 'generating…'}
       {lane.status === 'idle' && 'waiting'}
       {lane.status === 'done' && 'finished'}

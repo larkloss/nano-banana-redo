@@ -14,6 +14,7 @@ import {
   type PaintPrepared,
   type PaintSend,
 } from './paintEdit'
+import { PNG_ANSWER, vertexGenerate } from './vertex'
 import PaintEditWorker from './paintEdit.worker?worker&inline'
 
 // What this page has learned about the model, for as long as it is open.
@@ -141,6 +142,12 @@ async function inThreadEditor(source: Blob, strokes: PaintStroke[], modelShapes:
 // request is written out by hand: the tags need the v1beta API, and the SDK
 // version this app ships with does not know them and would leave them out —
 // the model would then see two untagged pictures and edit freely.
+//
+// Through Vertex AI (Google Cloud) the same parts go to its own endpoint
+// (see vertex.ts), with what differs there: the turn is marked as the
+// user's, the people settings ride along, a lossless answer is asked for by
+// another name, and no answer size is sent — the answer always has the base
+// image's size there, and a size above 2K would be refused.
 // ---------------------------------------------------------------------------
 
 const API = 'https://generativelanguage.googleapis.com/v1beta/models'
@@ -150,6 +157,9 @@ export interface PaintRequest {
   // The user's instruction for the painted area
   instruction: string
   thinkingLevel: ThinkingChoice
+  // Set when the edit goes through Vertex AI: the people settings, as the
+  // imageConfig fields they are sent as (peopleConfig in vertex.ts)
+  vertex?: { people: Record<string, string> }
 }
 
 // The instruction as the model gets it
@@ -191,19 +201,26 @@ export function paintImageSize(plan: PaintPlan): ImageSize {
 // JPEG, with its artefacts, next to lossless surroundings)
 async function requestBody(send: PaintSend, request: PaintRequest, png: boolean): Promise<string> {
   const [base, mask] = await Promise.all([blobToBase64(send.base), blobToBase64(send.mask)])
-  return JSON.stringify({
-    contents: [
-      {
-        parts: [
-          {
-            inlineData: { mimeType: send.base.type || 'image/png', data: base },
-            imageMetadata: { referenceType: 'BASE_IMAGE' },
-          },
-          { inlineData: { mimeType: 'image/png', data: mask }, imageMetadata: { referenceType: 'MASK' } },
-          { text: buildPaintPrompt(request.instruction) },
-        ],
+  const parts = [
+    {
+      inlineData: { mimeType: send.base.type || 'image/png', data: base },
+      imageMetadata: { referenceType: 'BASE_IMAGE' },
+    },
+    { inlineData: { mimeType: 'image/png', data: mask }, imageMetadata: { referenceType: 'MASK' } },
+    { text: buildPaintPrompt(request.instruction) },
+  ]
+  if (request.vertex) {
+    return JSON.stringify({
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        responseModalities: ['TEXT', 'IMAGE'],
+        thinkingConfig: { thinkingLevel: request.thinkingLevel.toUpperCase() },
+        imageConfig: { ...request.vertex.people, ...PNG_ANSWER },
       },
-    ],
+    })
+  }
+  return JSON.stringify({
+    contents: [{ parts }],
     generationConfig: {
       responseModalities: ['TEXT', 'IMAGE'],
       thinkingConfig: { thinkingLevel: request.thinkingLevel.toUpperCase() },
@@ -317,6 +334,10 @@ export function makePaintCaller(
     if (mock) {
       const parsed = await inner(params, signal)
       return parsed.images.length > 0 ? { ...parsed, images: [await mockAnswer(send)] } : parsed
+    }
+    // Through Vertex AI: signed with the Google sign-in, always for a PNG
+    if (request.vertex) {
+      return vertexGenerate(request.modelId, await body(send, true), signal, { enough: params.enough })
     }
     const png = askForPng
     try {
