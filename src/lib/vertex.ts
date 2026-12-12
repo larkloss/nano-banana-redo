@@ -9,7 +9,7 @@ import {
 } from './gemini'
 import { jsonText } from './errors'
 import { getModel } from './models'
-import { getGoogleAccess } from './googleAccess'
+import { getGoogleAccess, onGoogleAccessChange } from './googleAccess'
 import { dropToken, getAccessToken } from './vertexAuth'
 
 // Google's image models through Vertex AI, in the user's own Google Cloud
@@ -97,6 +97,8 @@ interface ApiPart {
 interface SafetyRating {
   category?: string
   blocked?: boolean
+  // The threshold Google applied in place of a lower one the request set
+  overwrittenThreshold?: string
 }
 interface ApiResponse {
   candidates?: {
@@ -134,24 +136,21 @@ function withSafety(body: string, form: SafetyForm): string {
 // (400) — over them by name, or, for a model that has not taken them in any
 // form yet, without a reason given: Google often says no more than "invalid
 // argument". -1: the refusal is not about them.
+const namesFilters = (text: string) =>
+  /safety.?setting|harm.?categor|harm.?block|HARM_CATEGORY|BLOCK_NONE|threshold/i.test(text)
 function nextSafetyForm(text: string, sent: string, at: number, taken: boolean): number {
   if (at >= FORMS.length - 1 || !sent.includes('"safetySettings":[')) return -1
-  const named = /safety.?setting|harm.?categor|harm.?block|HARM_CATEGORY|BLOCK_NONE|threshold/i.test(text)
+  const named = namesFilters(text)
   const unexplained = !taken && /^(request contains an invalid argument\.?)?$/i.test(apiMessage(text).trim())
-  if (!named && !unexplained) return -1
-  const form = FORMS[at]
-  // (the picture categories by name: on without them, at the same threshold or lower)
-  if (/HARM_CATEGORY_IMAGE/i.test(text) && form !== 'none' && form.pictures) {
-    return FORMS.findIndex((f, i) => i > at && f !== 'none' && !f.pictures)
-  }
-  return at + 1
+  // (one step at a time: no form that filters less is passed over)
+  return named || unexplained ? at + 1 : -1
 }
 
 // --- what was sent, for the settings panel to show --------------------------
 
-// The filters part of the last request a model accepted (HTTP 200), as it
-// was sent — so that what the panel promises can be checked against what
-// Google took
+// The filters part of the last request to a model that Google took (it
+// answered, and not with a refusal of the request), as it was sent — so that
+// what the panel promises can be checked against what Google took
 export interface FiltersSent {
   at: number
   // imageConfig.personGeneration / prominentPeople as sent (null: left out)
@@ -163,11 +162,21 @@ export interface FiltersSent {
   asked: boolean
   // … in this form (0: every category OFF; see FORMS)
   form: number
+  // Thresholds Google says it applied in place of the ones asked for
+  // ("CATEGORY: THRESHOLD")
+  raised: string[]
 }
 const sentByModel = new Map<string, FiltersSent>()
+// A request Google turned away as broken (400) since: when
+const refusedByModel = new Map<string, number>()
 const sentListeners = new Set<() => void>()
+let memoryVersion = 0
+const changed = () => {
+  memoryVersion += 1
+  sentListeners.forEach((listener) => listener())
+}
 
-function noteSent(modelId: string, payload: string, asked: boolean, form: number): void {
+function noteSent(modelId: string, payload: string, asked: boolean, form: number, raised: string[]): void {
   // (the pictures in a request are base64: no quotation marks in them, so
   // these fields are found without reading megabytes as JSON)
   const field = (name: string) => new RegExp(`"${name}":"([A-Z_]+)"`).exec(payload)?.[1] ?? null
@@ -178,19 +187,59 @@ function noteSent(modelId: string, payload: string, asked: boolean, form: number
     safety: asked ? safetyAs(FORMS[form]) : [],
     asked,
     form,
+    raised,
   })
-  sentListeners.forEach((listener) => listener())
+  refusedByModel.delete(modelId)
+  changed()
 }
 
-export function useFiltersSent(modelId: string): FiltersSent | null {
+// What this tab remembers about the filters, for the page to show: call the
+// hook (it follows every change), then ask
+export function useFiltersMemory(): number {
   return useSyncExternalStore(
     (listener) => {
       sentListeners.add(listener)
       return () => sentListeners.delete(listener)
     },
-    () => sentByModel.get(modelId) ?? null,
+    () => memoryVersion,
   )
 }
+const nameOf = (modelId: string) => getModel(modelId).vertexId ?? modelId
+export const filtersSent = (modelId: string): FiltersSent | null => sentByModel.get(modelId) ?? null
+// When a request to the model was turned away as broken, after the last one that went through
+export const filtersRefusedAt = (modelId: string): number | null => refusedByModel.get(modelId) ?? null
+// The models something went through to, in this tab
+export const filtersModels = (): string[] => [...sentByModel.keys()]
+// How the next request to a model says the content filters when they are
+// asked for: as { count, threshold } — or null when the model takes none
+export function filtersForm(modelId: string): { count: number; threshold: string } | null {
+  const settings = safetyAs(FORMS[safetyTaken.get(nameOf(modelId)) ?? 0])
+  return settings.length > 0 ? { count: settings.length, threshold: settings[0].threshold } : null
+}
+// Whether "prominent people: allowed" is left out for a model (it means the same)
+export const prominentLeftOut = (modelId: string): boolean => leftOut.get(nameOf(modelId))?.has('prominent') ?? false
+// Lets a model be asked with every filter OFF again, after it was remembered to take less
+export function askFiltersAfresh(modelId: string): void {
+  safetyTaken.delete(nameOf(modelId))
+  changed()
+}
+
+// All of this belongs to one Google Cloud project: forgotten when another is used
+let memoryProject: string | null = null
+function rememberFor(projectId: string): void {
+  if (memoryProject === projectId) return
+  const first = memoryProject === null
+  memoryProject = projectId
+  if (first) return
+  leftOut.clear()
+  safetyTaken.clear()
+  sentByModel.clear()
+  refusedByModel.clear()
+  changed()
+}
+// (also when the project ID is changed in the panel, so that the panel does
+// not go on showing the other project's)
+onGoogleAccessChange(() => rememberFor(getGoogleAccess().projectId))
 
 // The request without those fields. "Prominent people: blocked" is never
 // taken out: that would quietly allow what the user turned off.
@@ -374,76 +423,113 @@ export async function vertexGenerate(
     throw Object.assign(new Error(text || `HTTP ${status}`), { status, explained, ...(hint ? { hint } : {}) })
   }
 
+  rememberFor(projectId)
+  // One request and its answer. `status`: the HTTP status — or, where a
+  // stream that began well ends in an error of its own (and no picture had
+  // arrived whole before it), the status that error stands for.
+  interface Reply {
+    status: number
+    text: string
+    inStream?: boolean
+    answer?: ApiResponse
+    images?: ParsedImagePart[]
+  }
+  const exchange = async (payload: string): Promise<Reply> => {
+    const response = await send(payload)
+    if (!response.ok) return { status: response.status, text: (await response.text().catch(() => '')).trim() }
+    let answer: ApiResponse
+    try {
+      answer = readAnswer(await response.text())
+    } catch (err) {
+      if (signal.aborted) throw err
+      // (a connection lost half-way is for the retry engine: tried again)
+      if (err instanceof TypeError) throw err
+      return { status: 200, text: '' }
+    }
+    // The model's thinking arrives as parts of its own (Gemini 3 Pro Image
+    // even sends the pictures it tried on the way): not results
+    const images = (answer.candidates?.[0]?.content?.parts ?? [])
+      .filter((part) => !part.thought)
+      .flatMap((part): ParsedImagePart[] =>
+        part.inlineData?.data && part.inlineData.mimeType?.startsWith('image/')
+          ? [{ base64: part.inlineData.data, mimeType: part.inlineData.mimeType }]
+          : [],
+      )
+    if (answer.error && images.length === 0) {
+      return { status: streamStatus(answer.error), text: JSON.stringify({ error: answer.error }), inStream: true }
+    }
+    return { status: 200, text: '', answer, images }
+  }
+
   // The content filters, where the request sets them: in the form this
   // model has taken, or else the least filtering
   const asked = body.includes('"safetySettings":[')
-  const taken = safetyTaken.has(name)
   let form = safetyTaken.get(name) ?? 0
+  // (Google said by name that it was the filters it refused)
+  let saidSo = false
   const fields = new Set(leftOut.get(name))
   const shaped = () => withSafety(without(body, fields), FORMS[form])
   let payload = shaped()
-  let response = await send(payload)
+  let reply = await exchange(payload)
   // (at most once per field there is to leave out, and per form of the filters)
-  for (let round = 0; round < 2 + FORMS.length && response.status === 400; round++) {
-    const text = (await response.text().catch(() => '')).trim()
-    const field = refusedField(text, payload)
+  for (let round = 0; round < 2 + FORMS.length && reply.status === 400; round++) {
+    const field = refusedField(reply.text, payload)
     if (field) fields.add(field)
     else {
-      const next = nextSafetyForm(text, payload, form, taken)
-      if (next < 0) fail(400, text, payload)
+      // (whether the model has taken the filters is asked now, not at the
+      // start: another request of the run may have shown it meanwhile)
+      const next = nextSafetyForm(reply.text, payload, form, safetyTaken.has(name))
+      if (next < 0) break
+      saidSo ||= namesFilters(reply.text)
       form = next
     }
     payload = shaped()
-    response = await send(payload)
+    reply = await exchange(payload)
     // (went through without them: those fields were why)
-    if (response.ok && fields.size > 0) leftOut.set(name, new Set(fields))
+    if (reply.status === 200 && fields.size > 0) leftOut.set(name, new Set(fields))
   }
-  if (!response.ok) fail(response.status, (await response.text().catch(() => '')).trim(), payload)
-  if (asked) safetyTaken.set(name, form)
-  noteSent(modelId, payload, asked, asked ? form : FORMS.length - 1)
-
-  let answer: ApiResponse
-  try {
-    answer = readAnswer(await response.text())
-  } catch (err) {
-    if (signal.aborted) throw err
-    // (a connection lost half-way is for the retry engine: tried again)
-    if (err instanceof TypeError) throw err
-    return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
-  }
-  const candidate = answer.candidates?.[0]
-  // The model's thinking arrives as parts of its own (Gemini 3 Pro Image
-  // even sends the pictures it tried on the way): not results
-  const parts = (candidate?.content?.parts ?? []).filter((part) => !part.thought)
-  const images = parts.flatMap((part): ParsedImagePart[] =>
-    part.inlineData?.data && part.inlineData.mimeType?.startsWith('image/')
-      ? [{ base64: part.inlineData.data, mimeType: part.inlineData.mimeType }]
-      : [],
-  )
-  const text = parts
-    .filter((part) => typeof part.text === 'string')
-    .map((part) => part.text)
-    .join(' ')
-  // A stream can end in an error of its own. (If the picture had arrived
-  // whole before it, the picture is kept.)
-  if (answer.error && images.length === 0) {
-    const status = streamStatus(answer.error)
-    if (status === 401) {
+  if (reply.status !== 200) {
+    if (reply.inStream && reply.status === 401) {
       // The sign-in stopped being good half-way: dropped, and the next try
       // gets a new one the usual way (a failed try, not the end of the run)
       dropToken(token)
-      throw Object.assign(new Error(JSON.stringify({ error: answer.error })), {
+      throw Object.assign(new Error(reply.text), {
         status: 503,
         hint: 'Google stopped accepting the sign-in half-way through the answer',
       })
     }
-    fail(status, JSON.stringify({ error: answer.error }), payload)
+    if (reply.status === 400) {
+      refusedByModel.set(modelId, Date.now())
+      changed()
+    }
+    fail(reply.status, reply.text, payload)
   }
+  const answer = reply.answer
+  if (!answer) return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
+  const images = reply.images ?? []
+  const candidate = answer.candidates?.[0]
+  const ratings = [...(answer.promptFeedback?.safetyRatings ?? []), ...(candidate?.safetyRatings ?? [])]
+  // Google took the request as it was: remembered — a form that filters
+  // more not in place of one that filters less, unless Google named the
+  // filters as what it refused — and written down for the
+  // panel, with any threshold Google says it put in place of the one asked
+  if (asked) safetyTaken.set(name, saidSo ? form : Math.min(form, safetyTaken.get(name) ?? form))
+  noteSent(modelId, payload, asked, asked ? form : FORMS.length - 1, [
+    ...new Set(
+      ratings
+        .filter((rating) => rating.category && rating.overwrittenThreshold)
+        .map((rating) => `${rating.category!.replace('HARM_CATEGORY_', '')}: ${rating.overwrittenThreshold}`),
+    ),
+  ])
+  const text = (candidate?.content?.parts ?? [])
+    .filter((part) => !part.thought && typeof part.text === 'string')
+    .map((part) => part.text)
+    .join(' ')
   // Which of the content filters blocked it, where Google says so (it does
   // not when they are off), and Google's own words
   const blockedBy = [
     ...new Set(
-      [...(answer.promptFeedback?.safetyRatings ?? []), ...(candidate?.safetyRatings ?? [])]
+      ratings
         .filter((rating) => rating.blocked && rating.category)
         .map((rating) => HARM_WORDS[rating.category!] ?? rating.category!),
     ),

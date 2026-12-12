@@ -121,16 +121,20 @@ Good to know:
 - **Content filters** are Google's `safetySettings`: hate, harassment, sexually explicit and
   dangerous content, judged in the text and in the picture — eight filters. "Off" (the
   default here) sends each as `OFF`; "Google's default" says nothing about them. Under the
-  setting the panel checks all three settings against the least restrictive there is, and —
-  after each request — shows what Google accepted, field by field. A model that refuses
-  `OFF` is asked again with `BLOCK_NONE`, one that refuses the picture categories without
-  them, one that refuses all of it without the setting; the panel says which it was. Nobody
-  can turn off Google's filters for child safety, personal data and prohibited content, or
-  the model's own refusals. With a Gemini API key none of this is sent.
+  setting the panel checks what the next request says — all three settings — against the
+  least restrictive there is, and shows what the last request Google took said, field by
+  field. A model that refuses `OFF` is asked again with `BLOCK_NONE`, then without the
+  picture categories, then without the setting; the tab remembers what the model took (for
+  the project ID in use), the panel and the studio's Vertex note say so in amber, and a
+  button asks with `OFF` again.
+  "Took" means Google did not turn the request away — a picture can still be refused: nobody
+  can turn off Google's filters for child safety, for personal data and for what its policy
+  forbids outright (sexually explicit pictures among it), or the model's own refusals. With
+  a Gemini API key none of this is sent.
 - With more than one request at a time, a studio edit and a run for a single picture are sent
   that many times at once — you get, and pay for, that many results.
-- Not yet tried against Google from the deployed site. If the sign-in window says the origin
-  is not allowed although the address is listed exactly, the first thing to relax is the
+- Signing in from the deployed site works. Should the sign-in window ever say the origin is
+  not allowed although the address is listed exactly, the first thing to relax is the
   Worker's `Referrer-Policy: same-origin` header (`worker/index.ts`), to
   `strict-origin-when-cross-origin`.
 - 4K pictures are asked for as a stream, as Google advises for large pictures; the picture is

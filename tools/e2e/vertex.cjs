@@ -221,7 +221,7 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
     }
     // (the model's thinking, pictures included, comes as parts of its own)
     const thoughts = next.thoughts ? [{ text: 'Trying a composition…', thought: true }, { inlineData: { mimeType: 'image/png', data: pictures.other }, thought: true }] : []
-    return json({ candidates: [{ content: { parts: [...thoughts, { inlineData: picture }] }, finishReason: 'STOP' }] })
+    return json({ candidates: [{ content: { parts: [...thoughts, { inlineData: picture }] }, finishReason: 'STOP', ...(next.ratings ? { safetyRatings: next.ratings } : {}) }] })
   }
   await context.route(VERTEX + '/**', (route) => answer(route, net.vertex))
   await context.route(GEMINI + '/**', (route) => answer(route, net.gemini))
@@ -1126,17 +1126,22 @@ const image = (call) => config(call).imageConfig || {}
   const sentBox = (p) => p.locator('aside [data-filters-sent]')
   const sentKind = (p) => sentBox(p).getAttribute('data-filters-sent')
   const least = (p) => p.locator('aside [data-filters-least]').getAttribute('data-filters-least')
+  const row = (p, name) => p.locator(`aside [data-filters-row="${name}"] code`).innerText()
+  const ALL_NONE = filters([...TEXT_HARMS, ...IMAGE_HARMS], 'BLOCK_NONE')
+  const named = (message) => ({ status: 400, name: 'INVALID_ARGUMENT', message })
+  const NOT_OFF = 'Invalid value at \'safety_settings[0].threshold\': "OFF" is not supported for this model.'
+  const NOT_PICTURES = 'HARM_CATEGORY_IMAGE_HATE is not a supported safety category for this model.'
   {
     const { p, net, errors, context } = await open(browser, helper, pictures)
     const before = { kind: await sentKind(p), least: await least(p), text: await checkBox(p).innerText() }
     check('the panel has “Content filters”, off by default, and says that every filter a request can set is at its least restrictive: People ALLOW_ALL, Prominent people allowed, 8 × OFF', (await chip(p, 'Off — least filtering').count()) === 1 && (await chip(p, 'Google’s default').count()) === 1 && before.least === 'yes' && /People\s*ALLOW_ALL/.test(before.text) && /Prominent people\s*ALLOW_PROMINENT_PEOPLE/.test(before.text) && /Content filters\s*8 × OFF/.test(before.text) && /Every filter a request can set is at its least restrictive/.test(before.text), short(before.text, 220))
-    check('… and, before anything was sent, that nothing was sent yet — and what no request can turn off', before.kind === 'none' && /Nothing was sent to .* from this tab yet/.test(before.text) && /child safety, personal data and prohibited content/.test(before.text))
+    check('… and, before anything was sent, that nothing was sent yet — and what no request can turn off', before.kind === 'none' && /Google has not taken a request to .* from this tab yet/.test(before.text) && /child safety, for personal data and for what its policy forbids outright/.test(before.text) && (await p.locator('aside [data-filters-again]').count()) === 0)
     let bar = await run(p)
     const first = net.vertex[0]
     check('a generation says the eight content filters — four for text, four for pictures — each OFF, beside the people settings', /All 1 image are ready/.test(bar) && net.vertex.length === 1 && same(first.body.safetySettings, ALL_OFF) && image(first).personGeneration === 'ALLOW_ALL' && image(first).prominentPeople === 'ALLOW_PROMINENT_PEOPLE', JSON.stringify(first.body.safetySettings).slice(0, 200))
     await sentBox(p).locator('summary').click()
     const after = { kind: await sentKind(p), text: await sentBox(p).innerText(), each: await p.locator('aside [data-filters-each] li').allInnerTexts() }
-    check('after it the panel says what Google accepted, field by field: personGeneration ALLOW_ALL, prominentPeople ALLOW_PROMINENT_PEOPLE, safetySettings 8 × OFF — and each of the eight by name', after.kind === 'full' && /Google accepted the last request to .* with:/.test(after.text) && /personGeneration — ALLOW_ALL/.test(after.text) && /prominentPeople — ALLOW_PROMINENT_PEOPLE/.test(after.text) && /safetySettings — 8 × OFF/.test(after.text) && after.each.length === 8 && after.each.every((line) => /: OFF$/.test(line)) && same(after.each.map((line) => 'HARM_CATEGORY_' + line.split(':')[0]), [...TEXT_HARMS, ...IMAGE_HARMS]) && !/changed since/.test(after.text), short(after.text, 260))
+    check('after it the panel says what the request Google took said, field by field: personGeneration ALLOW_ALL, prominentPeople ALLOW_PROMINENT_PEOPLE, safetySettings 8 × OFF — and each of the eight by name', after.kind === 'full' && /The last request to .* that Google took \(.*\) said:/.test(after.text) && /personGeneration — ALLOW_ALL/.test(after.text) && /prominentPeople — ALLOW_PROMINENT_PEOPLE/.test(after.text) && /safetySettings — 8 × OFF/.test(after.text) && after.each.length === 8 && after.each.every((line) => /: OFF$/.test(line)) && same(after.each.map((line) => 'HARM_CATEGORY_' + line.split(':')[0]), [...TEXT_HARMS, ...IMAGE_HARMS]) && !/changed since/.test(after.text), short(after.text, 260))
     if (SHOTS) { await checkBox(p).scrollIntoViewIfNeeded(); await frame(p); await p.locator('aside').screenshot({ path: path.join(SHOTS, '7a-filters-accepted.png') }) }
 
     // An edit in the studio, and a painted edit
@@ -1160,7 +1165,10 @@ const image = (call) => config(call).imageConfig || {}
     bar = await run(p)
     const plain = net.vertex[net.vertex.length - 1]
     const left = await sentBox(p).innerText()
-    check('… and the next request has no safetySettings at all — which the panel then says Google accepted', /ready/.test(bar) && !('safetySettings' in plain.body) && /safetySettings — left out/.test(left) && !/changed since/.test(left) && (await sentKind(p)) === 'full', short(left, 160))
+    check('… and the next request has no safetySettings at all — which the panel then says of the request Google took', /ready/.test(bar) && !('safetySettings' in plain.body) && /safetySettings — left out/.test(left) && !/changed since/.test(left) && (await sentKind(p)) === 'full', short(left, 160))
+    const studioDefault = async () => { await openStudio(p); const text = await p.locator(`${DLG} [data-vertex-filters]`).innerText(); const kind = await p.locator(`${DLG} [data-vertex-filters]`).getAttribute('data-vertex-filters'); await p.keyboard.press('Escape'); await p.waitForSelector(DLG, { state: 'detached' }); return { text, kind } }
+    const inStudio = await studioDefault()
+    check('… and the studio’s note says “filters: Google’s default”, not “filters off”', inStudio.kind === 'less' && /filters: Google’s default/.test(inStudio.text) && !/filters off/.test(inStudio.text), inStudio.text)
     await chip(p, 'Off — least filtering').click()
     await chip(p, 'Adults only').click()
     const adults = { least: await least(p), text: await checkBox(p).innerText() }
@@ -1183,27 +1191,52 @@ const image = (call) => config(call).imageConfig || {}
   {
     // A model that does not take "OFF"
     const { p, net, errors, context } = await open(browser, helper, pictures)
-    net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'Invalid value at \'safety_settings[0].threshold\': "OFF" is not supported for this model.' })
+    net.script.push(named(NOT_OFF))
     let bar = await run(p)
     const text = await sentBox(p).innerText()
-    check('a model that refuses “OFF” is asked again with BLOCK_NONE for all eight, within the same try — and the panel says so', /All 1 image are ready/.test(bar) && /1 try/.test(bar) && net.vertex.length === 2 && same(net.vertex[0].body.safetySettings, ALL_OFF) && same(net.vertex[1].body.safetySettings, filters([...TEXT_HARMS, ...IMAGE_HARMS], 'BLOCK_NONE')) && (await sentKind(p)) === 'fewer' && /safetySettings — 8 × BLOCK_NONE/.test(text) && /did not take “OFF” for this model/.test(text), short(text, 260))
+    check('a model that refuses “OFF” is asked again with BLOCK_NONE for all eight, within the same try — and the panel says so', /All 1 image are ready/.test(bar) && /1 try/.test(bar) && net.vertex.length === 2 && same(net.vertex[0].body.safetySettings, ALL_OFF) && same(net.vertex[1].body.safetySettings, ALL_NONE) && (await sentKind(p)) === 'fewer' && /safetySettings — 8 × BLOCK_NONE/.test(text) && /Google turned “OFF” down, so this request said BLOCK_NONE instead/.test(text), short(text, 260))
+    const top = { least: await least(p), row: await row(p, 'Content filters'), text: await checkBox(p).innerText(), field: await p.locator('aside').innerText() }
+    check('… and from then on the top of the check says what the next request will say — 8 × BLOCK_NONE, not at the least restrictive — instead of “8 × OFF”', top.least === 'no' && top.row === '8 × BLOCK_NONE' && /Not at the least restrictive: .* did not take “OFF”, so the content filters go out as BLOCK_NONE/.test(top.text) && !/Every filter a request can set is at its least restrictive/.test(top.text) && /Asked for as OFF — but .* did not take that in this tab/.test(top.field) && !/Each is set to OFF with every Vertex AI request/.test(top.field), `${top.row} · ${short(top.text, 200)}`)
     if (SHOTS) { await checkBox(p).scrollIntoViewIfNeeded(); await frame(p); await p.locator('aside').screenshot({ path: path.join(SHOTS, '7b-filters-fewer.png') }) }
     bar = await run(p)
-    check('… and the model is not asked with “OFF” again in this tab: the next request goes out with BLOCK_NONE at once', net.vertex.length === 3 && same(net.vertex[2].body.safetySettings, filters([...TEXT_HARMS, ...IMAGE_HARMS], 'BLOCK_NONE')))
+    check('… and the model is not asked with “OFF” again in this tab: the next request goes out with BLOCK_NONE at once — as the check said', net.vertex.length === 3 && same(net.vertex[2].body.safetySettings, ALL_NONE) && (await row(p, 'Content filters')) === '8 × BLOCK_NONE')
+    await openStudio(p)
+    const lessNote = { kind: await p.locator(`${DLG} [data-vertex-filters]`).getAttribute('data-vertex-filters'), text: await p.locator(`${DLG} [data-vertex-note]`).innerText() }
+    check('… and the studio’s note says the same: “filters: 8 × BLOCK_NONE”, not “filters off”', lessNote.kind === 'less' && /filters: 8 × BLOCK_NONE/.test(lessNote.text) && !/filters off/.test(lessNote.text), lessNote.text)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
     // (once a model has taken the filters, a refusal without a reason is not put down to them)
     net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' })
     bar = await run(p)
-    check('… and an unexplained refusal after that is shown as what it is, with no further asking', net.vertex.length === 4 && /Request rejected \(400\)\. Request contains an invalid argument\./.test(bar), short(bar, 120))
+    const turned = await p.locator('aside [data-filters-refused]').innerText().catch(() => '')
+    check('… and an unexplained refusal after that is shown as what it is, with no further asking — and the panel says a later request was turned away', net.vertex.length === 4 && /Request rejected \(400\)\. Request contains an invalid argument\./.test(bar) && /A later request \(.*\) was turned away by Google as it stood/.test(turned) && (await sentKind(p)) === 'fewer', `${short(bar, 100)} · ${turned}`)
+    // Asking with OFF again
+    await p.locator('aside [data-filters-again]').click()
+    const afresh = { least: await least(p), row: await row(p, 'Content filters'), button: await p.locator('aside [data-filters-again]').count() }
+    bar = await run(p)
+    const back = { kind: await sentKind(p), text: await sentBox(p).innerText() }
+    check('“Ask … with OFF again” puts the model back to all eight OFF: the check says so, the next request says so, and — taken this time — the panel says so', afresh.least === 'yes' && afresh.row === '8 × OFF' && afresh.button === 0 && /ready/.test(bar) && net.vertex.length === 5 && same(net.vertex[4].body.safetySettings, ALL_OFF) && back.kind === 'full' && /safetySettings — 8 × OFF/.test(back.text) && !/turned away/.test(back.text) && (await least(p)) === 'yes', short(back.text, 160))
+    // The memory belongs to the project
+    net.script.push(named(NOT_OFF))
+    await run(p)
+    const held = await row(p, 'Content filters')
+    await p.locator('aside input[aria-label="Google Cloud project ID"]').fill('another-project-7')
+    await frame(p)
+    const cleared = { kind: await sentKind(p), row: await row(p, 'Content filters'), least: await least(p) }
+    check('what a model took belongs to the Google Cloud project: with another project ID the panel starts over — nothing taken yet, all eight OFF next', held === '8 × BLOCK_NONE' && cleared.kind === 'none' && cleared.row === '8 × OFF' && cleared.least === 'yes', `${held} → ${cleared.row} (${cleared.kind})`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
   {
     // A model that does not take the picture categories
     const { p, net, errors, context } = await open(browser, helper, pictures)
-    net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'HARM_CATEGORY_IMAGE_HATE is not a supported safety category for this model.' })
+    net.script.push(named(NOT_PICTURES), named(NOT_PICTURES))
     const bar = await run(p)
     const text = await sentBox(p).innerText()
-    check('a model that refuses the picture categories is asked again with the four for text, still OFF — and the panel says the picture ones were left out', /All 1 image are ready/.test(bar) && net.vertex.length === 2 && same(net.vertex[1].body.safetySettings, filters(TEXT_HARMS, 'OFF')) && (await sentKind(p)) === 'fewer' && /safetySettings — 4 × OFF/.test(text) && /did not take the four picture categories/.test(text) && !/did not take “OFF”/.test(text), short(text, 260))
+    const forms = net.vertex.map((c) => (c.body.safetySettings ? `${c.body.safetySettings.length}×${c.body.safetySettings[0].threshold}` : 'none'))
+    check('a model that refuses the picture categories is asked one step at a time — all eight as BLOCK_NONE first, so that nothing that filters less is passed over — then with the four for text, OFF; the panel says the picture ones went without', /All 1 image are ready/.test(bar) && same(forms, ['8×OFF', '8×BLOCK_NONE', '4×OFF']) && same(net.vertex[2].body.safetySettings, filters(TEXT_HARMS, 'OFF')) && (await sentKind(p)) === 'fewer' && /safetySettings — 4 × OFF/.test(text) && /Google turned the four picture filters down/.test(text) && !/Google turned “OFF” down/.test(text), `${forms.join(' → ')} · ${short(text, 200)}`)
+    const top = { least: await least(p), row: await row(p, 'Content filters'), text: await checkBox(p).innerText() }
+    check('… and the check says the next request has 4 × OFF, and that Google’s default applies to the picture filters', top.least === 'no' && top.row === '4 × OFF' && /did not take the four picture filters, so Google’s default applies to those/.test(top.text), short(top.text, 200))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -1214,7 +1247,7 @@ const image = (call) => config(call).imageConfig || {}
     let bar = await run(p)
     const forms = net.vertex.map((c) => (c.body.safetySettings ? `${c.body.safetySettings.length}×${c.body.safetySettings[0].threshold}` : 'none'))
     const text = await sentBox(p).innerText()
-    check('a model new to this tab that refuses without a reason is asked in each form in turn — 8×OFF, 8×BLOCK_NONE, 4×OFF, 4×BLOCK_NONE, then without — and the panel says Google’s default applies', /All 1 image are ready/.test(bar) && same(forms, ['8×OFF', '8×BLOCK_NONE', '4×OFF', '4×BLOCK_NONE', 'none']) && net.vertex.slice(0, 4).every((c) => image(c).personGeneration === 'ALLOW_ALL') && (await sentKind(p)) === 'fewer' && /safetySettings — left out/.test(text) && /did not take the content filters for this model in any form/.test(text), `${forms.join(' → ')} · ${short(text, 160)}`)
+    check('a model new to this tab that refuses without a reason is asked in each form in turn — 8×OFF, 8×BLOCK_NONE, 4×OFF, 4×BLOCK_NONE, then without — and the panel says Google’s default applies', /All 1 image are ready/.test(bar) && same(forms, ['8×OFF', '8×BLOCK_NONE', '4×OFF', '4×BLOCK_NONE', 'none']) && net.vertex.slice(0, 4).every((c) => image(c).personGeneration === 'ALLOW_ALL') && (await sentKind(p)) === 'fewer' && /safetySettings — left out/.test(text) && /Google turned the content filters down in every form/.test(text) && (await least(p)) === 'no' && (await row(p, 'Content filters')) === 'not said' && /did not take the content filters in any form, so Google’s default applies to them/.test(await checkBox(p).innerText()), `${forms.join(' → ')} · ${short(text, 160)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -1223,12 +1256,62 @@ const image = (call) => config(call).imageConfig || {}
     const { p, net, errors, context } = await open(browser, helper, pictures)
     net.script.push(...Array.from({ length: 5 }, () => ({ status: 400, name: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' })))
     const bar = await run(p)
-    check('if the request is refused in every form the run ends with Google’s refusal, and the panel claims nothing', net.vertex.length === 5 && /Request rejected \(400\)\. Request contains an invalid argument\./.test(bar) && (await sentKind(p)) === 'none', short(bar, 120))
+    const turned = await p.locator('aside [data-filters-refused]').innerText().catch(() => '')
+    check('if the request is refused in every form the run ends with Google’s refusal, and the panel claims nothing — but for a request turned away', net.vertex.length === 5 && /Request rejected \(400\)\. Request contains an invalid argument\./.test(bar) && (await sentKind(p)) === 'none' && /A request \(.*\) was turned away by Google as it stood/.test(turned) && (await row(p, 'Content filters')) === '8 × OFF' && (await least(p)) === 'yes', `${short(bar, 100)} · ${turned}`)
     net.script.length = 0
     const again = await run(p)
-    check('… and nothing is held against the model: the next request says all eight OFF again', /All 1 image are ready/.test(again) && same(net.vertex[5].body.safetySettings, ALL_OFF) && (await sentKind(p)) === 'full')
+    check('… and nothing is held against the model: the next request says all eight OFF again', /All 1 image are ready/.test(again) && same(net.vertex[5].body.safetySettings, ALL_OFF) && (await sentKind(p)) === 'full' && (await p.locator('aside [data-filters-refused]').count()) === 0)
+    // A threshold Google says it put in place of the one asked for
+    net.script.push({ ratings: [{ category: 'HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT', probability: 'LOW', overwrittenThreshold: 'BLOCK_MEDIUM_AND_ABOVE' }, { category: 'HARM_CATEGORY_HATE_SPEECH', probability: 'NEGLIGIBLE' }] })
+    await run(p)
+    const raised = await p.locator('aside [data-filters-raised]').innerText().catch(() => '')
+    check('when Google’s answer says it applied a stricter threshold than asked, the panel says which', (await sentKind(p)) === 'fewer' && /stricter threshold than asked to that answer: IMAGE_SEXUALLY_EXPLICIT: BLOCK_MEDIUM_AND_ABOVE\./.test(raised) && !/HATE/.test(raised), raised)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
+  }
+  {
+    // One model for the page, another in the studio
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    await run(p)
+    await openStudio(p)
+    await p.locator('select#studio-model').selectOption('gemini-3-pro-image-preview')
+    await frame(p)
+    const sent = net.vertex.length
+    net.script.push(named(NOT_OFF))
+    await apply(p, 'make it warmer')
+    const calls = net.vertex.slice(sent)
+    const note = { kind: await p.locator(`${DLG} [data-vertex-filters]`).getAttribute('data-vertex-filters'), text: await p.locator(`${DLG} [data-vertex-note]`).innerText() }
+    check('a studio edit with another model that refuses “OFF” goes out again as BLOCK_NONE — and the studio’s note says so for that model', calls.length === 2 && calls.every((c) => c.url.includes('/gemini-3-pro-image:')) && same(calls[0].body.safetySettings, ALL_OFF) && same(calls[1].body.safetySettings, ALL_NONE) && note.kind === 'less' && /filters: 8 × BLOCK_NONE/.test(note.text), note.text)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    const others = await p.locator('aside [data-filters-others]').innerText().catch(() => '')
+    check('… and the panel, which is about the page’s own model, lists the other one with what Google took from it: 8 × BLOCK_NONE, less than asked for', (await least(p)) === 'yes' && (await row(p, 'Content filters')) === '8 × OFF' && /Other models used from this tab/.test(others) && /8 × BLOCK_NONE, less than asked for/.test(others), short(others, 200))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // A 4K answer comes as a stream, and a stream can carry the refusal
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { imageSize: '4K', attemptsCap: 1 } })
+    net.script.push({ raw: `data: ${JSON.stringify({ error: { code: 400, message: NOT_OFF, status: 'INVALID_ARGUMENT' } })}\r\n\r\n` })
+    const bar = await run(p)
+    const text = await sentBox(p).innerText()
+    check('a refusal of “OFF” that arrives inside a 4K stream is answered the same way: asked again as BLOCK_NONE within the try, and only the request that brought a picture is written down as taken', /All 1 image are ready/.test(bar) && net.vertex.length === 2 && net.vertex.every((c) => c.url.includes(':streamGenerateContent')) && same(net.vertex[0].body.safetySettings, ALL_OFF) && same(net.vertex[1].body.safetySettings, ALL_NONE) && (await sentKind(p)) === 'fewer' && /safetySettings — 8 × BLOCK_NONE/.test(text) && (await row(p, 'Content filters')) === '8 × BLOCK_NONE', `${short(bar, 80)} · ${short(text, 160)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // The choice as it was stored
+    const kept = await open(browser, helper, pictures, { settings: { vertexFilters: 'default' } })
+    const keptNow = { least: await least(kept.p), row: await row(kept.p, 'Content filters') }
+    await run(kept.p)
+    await sleep(700)
+    const keptStored = await kept.p.evaluate(() => JSON.parse(localStorage.getItem('nbr.settings.v1')).vertexFilters)
+    check('“Google’s default” is kept over a reload: the panel says the filters are not said, and no request says them', keptNow.least === 'no' && keptNow.row === 'not said' && kept.net.vertex.length === 1 && !('safetySettings' in kept.net.vertex[0].body) && keptStored === 'default', `${keptNow.row} · ${keptStored}`)
+    await close(kept.p, kept.context)
+    const odd = await open(browser, helper, pictures, { settings: { vertexFilters: 'strict' } })
+    await run(odd.p)
+    check('a stored value that is neither is read as “off”: the least filtering', (await least(odd.p)) === 'yes' && same(odd.net.vertex[0].body.safetySettings, ALL_OFF))
+    await close(odd.p, odd.context)
   }
 
   // ---- 6. What is offered, and what is missing ------------------------------------------------

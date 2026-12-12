@@ -22,6 +22,8 @@ import {
 } from '../../lib/paint'
 import { paintsInModelShapes } from '../../lib/paintEditClient'
 import { goesThroughVertex, useGoogleAccess } from '../../lib/googleAccess'
+import { useFiltersMemory } from '../../lib/vertex'
+import { contentFiltersNow } from '../../lib/vertexFilterWords'
 import { MarkedImage, type FoundBox } from './MarkedImage'
 import { PreviewImage } from '../common/PreviewImage'
 import { LocatorModelPicker } from './LocatorModelPicker'
@@ -100,6 +102,10 @@ export function EditStudio({
   // Edits with this model go through Vertex AI (chosen in the settings
   // panel): the people settings made there apply here as well
   const viaVertex = goesThroughVertex(modelId, useGoogleAccess())
+  // How the content filters go out for this model (it follows what the tab
+  // remembers of what Google took)
+  useFiltersMemory()
+  const filtersNow = contentFiltersNow(settings.vertexFilters, modelId)
   // Held-down views of the stage: the version it came from, the model's own
   // whole picture, or the area that was replaced
   const [peek, setPeek] = useState<null | 'before' | 'whole' | 'area'>(null)
@@ -382,13 +388,22 @@ export function EditStudio({
                   'the main page apply to every edit here, painted edits included: ' +
                   `People — ${PEOPLE_WORDS[settings.vertexPeople]}; Prominent people — ` +
                   `${settings.vertexProminent === 'block' ? 'blocked' : 'allowed'}; Content filters — ` +
-                  `${settings.vertexFilters === 'off' ? 'off' : 'Google’s default'}.`
+                  (settings.vertexFilters !== 'off'
+                    ? 'Google’s default.'
+                    : filtersNow.least
+                      ? 'off (each of the eight set to OFF).'
+                      : `asked for as off, but ${filtersNow.why}. The settings panel of the main page has the details.`)
                 }
                 className="cursor-help rounded-full border border-zinc-700 px-2.5 py-1 text-[10px] text-zinc-400"
               >
                 Vertex AI · people: {PEOPLE_WORDS[settings.vertexPeople]}
-                {settings.vertexProminent === 'block' ? ', no prominent people' : ', prominent people allowed'}
-                {settings.vertexFilters === 'off' ? ', filters off' : ''}
+                {settings.vertexProminent === 'block' ? ', no prominent people' : ', prominent people allowed'},{' '}
+                <span
+                  data-vertex-filters={filtersNow.least ? 'least' : 'less'}
+                  className={settings.vertexFilters === 'off' && !filtersNow.least ? 'text-amber-400' : undefined}
+                >
+                  {filtersNow.chip}
+                </span>
               </span>
             )}
             <label className="text-[11px] text-zinc-500" htmlFor="studio-model">
