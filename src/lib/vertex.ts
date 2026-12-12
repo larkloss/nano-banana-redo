@@ -446,6 +446,11 @@ export async function vertexGenerate(
       if (err instanceof TypeError) throw err
       return { status: 200, text: '' }
     }
+    // (a 200 with nothing of an answer in it — an empty body, a page from
+    // something in between — was not read either)
+    const first = answer.candidates?.[0]
+    const nothing = !first?.content?.parts?.length && !first?.finishReason && !first?.finishMessage
+    if (nothing && !answer.promptFeedback && !answer.error) return { status: 200, text: '' }
     // The model's thinking arrives as parts of its own (Gemini 3 Pro Image
     // even sends the pictures it tried on the way): not results
     const images = (answer.candidates?.[0]?.content?.parts ?? [])
@@ -477,8 +482,10 @@ export async function vertexGenerate(
     if (field) fields.add(field)
     else {
       // (whether the model has taken the filters is asked now, not at the
-      // start: another request of the run may have shown it meanwhile)
-      const next = nextSafetyForm(reply.text, payload, form, safetyTaken.has(name))
+      // start: another request of the run may have shown it meanwhile — and
+      // it counts only if what it took is the form just refused, or one
+      // that filters less: a later form taken says nothing for this one)
+      const next = nextSafetyForm(reply.text, payload, form, (safetyTaken.get(name) ?? Infinity) <= form)
       if (next < 0) break
       saidSo ||= namesFilters(reply.text)
       form = next

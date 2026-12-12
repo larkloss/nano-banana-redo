@@ -126,7 +126,9 @@ Good to know:
   field. A model that refuses `OFF` is asked again with `BLOCK_NONE`, then without the
   picture categories, then without the setting; the tab remembers what the model took (for
   the project ID in use), the panel and the studio's Vertex note say so in amber, and a
-  button asks with `OFF` again.
+  button asks with `OFF` again. Other models used from the tab (in the studio, say) are
+  listed with what their next request says. While a run or a studio edit is under way the
+  three settings are locked: it keeps the ones it started with.
   "Took" means Google did not turn the request away — a picture can still be refused: nobody
   can turn off Google's filters for child safety, for personal data and for what its policy
   forbids outright (sexually explicit pictures among it), or the model's own refusals. With

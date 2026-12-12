@@ -1284,8 +1284,53 @@ const image = (call) => config(call).imageConfig || {}
     check('a studio edit with another model that refuses “OFF” goes out again as BLOCK_NONE — and the studio’s note says so for that model', calls.length === 2 && calls.every((c) => c.url.includes('/gemini-3-pro-image:')) && same(calls[0].body.safetySettings, ALL_OFF) && same(calls[1].body.safetySettings, ALL_NONE) && note.kind === 'less' && /filters: 8 × BLOCK_NONE/.test(note.text), note.text)
     await p.keyboard.press('Escape')
     await p.waitForSelector(DLG, { state: 'detached' })
-    const others = await p.locator('aside [data-filters-others]').innerText().catch(() => '')
-    check('… and the panel, which is about the page’s own model, lists the other one with what Google took from it: 8 × BLOCK_NONE, less than asked for', (await least(p)) === 'yes' && (await row(p, 'Content filters')) === '8 × OFF' && /Other models used from this tab/.test(others) && /8 × BLOCK_NONE, less than asked for/.test(others), short(others, 200))
+    const othersBox = p.locator('aside [data-filters-others]')
+    const PRO = 'gemini-3-pro-image-preview'
+    const others = { kind: await othersBox.getAttribute('data-filters-others').catch(() => ''), text: await othersBox.innerText().catch(() => ''), field: await p.locator('aside').innerText() }
+    check('… and the panel, which is about the page’s own model, lists the other one with what ITS next request says — 8 × BLOCK_NONE, and why — and no longer says “every Vertex AI request”', (await least(p)) === 'yes' && (await row(p, 'Content filters')) === '8 × OFF' && others.kind === 'less' && /Other models used from this tab/.test(others.text) && /the next request says 8 × BLOCK_NONE: .* did not take “OFF”/.test(others.text) && /Google last took \(.*\): 8 × BLOCK_NONE/.test(others.text) && /Each is set to OFF with every Vertex AI request to .* — but another model used from this tab did not take that/.test(others.field) && !/Each is set to OFF with every Vertex AI request, edits in the studio/.test(others.field), short(others.text, 240))
+    // What the list says is about the next request, not only the last one taken
+    await chip(p, 'Google’s default').click()
+    // (the studio opens with the page's model: the other one is chosen again)
+    const withPro = async () => { await openStudio(p); await p.locator('select#studio-model').selectOption(PRO); await frame(p) }
+    await withPro()
+    await apply(p, 'a little cooler')
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    const underDefault = { last: net.vertex[net.vertex.length - 1], text: await othersBox.innerText() }
+    await chip(p, 'Off — least filtering').click()
+    const offAgain = { kind: await othersBox.getAttribute('data-filters-others'), text: await othersBox.innerText() }
+    check('… also after a request to that model under “Google’s default”: back on “Off”, the list still says its next request is 8 × BLOCK_NONE, though the last one taken left the filters out', !('safetySettings' in underDefault.last.body) && /the next request says not said/.test(underDefault.text) && offAgain.kind === 'less' && /the next request says 8 × BLOCK_NONE/.test(offAgain.text) && /Google last took \(.*\): left out/.test(offAgain.text), short(offAgain.text, 240))
+    await p.locator(`aside [data-filters-again-other="${PRO}"]`).click()
+    const freed = { kind: await othersBox.getAttribute('data-filters-others'), text: await othersBox.innerText() }
+    await withPro()
+    await apply(p, 'a little warmer again')
+    const proAgain = net.vertex[net.vertex.length - 1]
+    const noteAgain = await p.locator(`${DLG} [data-vertex-filters]`).getAttribute('data-vertex-filters')
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    check('… and its “Ask with OFF again” puts that model back: the list says 8 × OFF, and the next edit with it says all eight OFF', freed.kind === 'least' && /the next request says 8 × OFF \(least restrictive\)/.test(freed.text) && proAgain.url.includes('/gemini-3-pro-image:') && same(proAgain.body.safetySettings, ALL_OFF) && noteAgain === 'least', short(freed.text, 200))
+
+    // An edit that goes on with the studio closed keeps the settings it started with: they are locked meanwhile
+    const lock = async () => ({
+      people: await chip(p, 'Adults only').isDisabled(),
+      prominent: await chip(p, 'Blocked').isDisabled(),
+      filters: await chip(p, 'Google’s default').isDisabled(),
+      line: await p.locator('aside [data-filters-locked]').innerText().catch(() => ''),
+    })
+    const free = await lock()
+    await openStudio(p)
+    net.script.push({ hold: true })
+    await apply(p, 'and a bit darker', { wait: false })
+    for (let i = 0; i < 100 && net.held.length < 1; i++) await sleep(50)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    const locked = await lock()
+    await chip(p, 'Google’s default').click({ force: true }).catch(() => undefined)
+    const stillOff = await row(p, 'Content filters')
+    net.held.splice(0).forEach((release) => release())
+    await p.waitForFunction(() => !document.querySelector('aside [data-filters-locked]'), null, { timeout: 30000 })
+    const freeAgain = await lock()
+    check('while a studio edit goes on with the studio closed, People, Prominent people and Content filters are locked, with a line saying why — so the check cannot promise what that edit does not send', !free.people && !free.prominent && !free.filters && !free.line && locked.people && locked.prominent && locked.filters && /The edit under way keeps the settings it started with/.test(locked.line) && stillOff === '8 × OFF' && !freeAgain.people && !freeAgain.filters && !freeAgain.line && same(net.vertex[net.vertex.length - 1].body.safetySettings, ALL_OFF), JSON.stringify(locked))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -1296,6 +1341,42 @@ const image = (call) => config(call).imageConfig || {}
     const bar = await run(p)
     const text = await sentBox(p).innerText()
     check('a refusal of “OFF” that arrives inside a 4K stream is answered the same way: asked again as BLOCK_NONE within the try, and only the request that brought a picture is written down as taken', /All 1 image are ready/.test(bar) && net.vertex.length === 2 && net.vertex.every((c) => c.url.includes(':streamGenerateContent')) && same(net.vertex[0].body.safetySettings, ALL_OFF) && same(net.vertex[1].body.safetySettings, ALL_NONE) && (await sentKind(p)) === 'fewer' && /safetySettings — 8 × BLOCK_NONE/.test(text) && (await row(p, 'Content filters')) === '8 × BLOCK_NONE', `${short(bar, 80)} · ${short(text, 160)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // A 200 with nothing of an answer in it
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { attemptsCap: 1 } })
+    net.script.push({ raw: '<html><body>502 Bad Gateway</body></html>' })
+    const bar = await run(p)
+    check('a 200 that holds no answer at all is not written down as a request Google took', net.vertex.length === 1 && /came back unreadable/.test(bar) && (await sentKind(p)) === 'none' && (await row(p, 'Content filters')) === '8 × OFF', short(bar, 140))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // Two requests side by side to a model that refuses OFF without a reason
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    await run(p)
+    await p.locator('aside input[aria-label="Google Cloud project ID"]').fill('proj-43')
+    await frame(p)
+    const sent = net.vertex.length
+    const BLANK = { status: 400, name: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' }
+    // the generation: OFF → refused, BLOCK_NONE → held, then a picture; the edit: OFF → refused, held
+    net.script.push({ ...BLANK }, { hold: true }, { ...BLANK, hold: true })
+    const before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    for (let i = 0; i < 300 && net.vertex.length < sent + 2; i++) await sleep(100)
+    await openStudio(p)
+    const turn = await apply(p, 'make it warmer', { wait: false })
+    for (let i = 0; i < 300 && net.vertex.length < sent + 3; i++) await sleep(100)
+    net.held[0]()
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 90000 })
+    net.held[1]()
+    const text = await finished(p, turn, 90000)
+    const forms = net.vertex.slice(sent).map((c) => (c.body.safetySettings ? `${c.body.safetySettings.length}×${c.body.safetySettings[0].threshold}` : 'none'))
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    check('an edit whose unexplained refusal of OFF arrives after a generation beside it was taken as BLOCK_NONE goes on to BLOCK_NONE too, instead of ending as “rejected”', same(forms, ['8×OFF', '8×BLOCK_NONE', '8×OFF', '8×BLOCK_NONE']) && !/rejected/i.test(text) && (await row(p, 'Content filters')) === '8 × BLOCK_NONE' && (await p.locator('aside [data-filters-refused]').count()) === 0, `${forms.join(' → ')} · ${short(text, 120)}`)
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }

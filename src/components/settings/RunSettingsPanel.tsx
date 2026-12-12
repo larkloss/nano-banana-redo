@@ -429,7 +429,7 @@ export function RunSettingsPanel({
                     key={choice.value}
                     active={settings.vertexPeople === choice.value}
                     onClick={() => onUpdate({ vertexPeople: choice.value })}
-                    disabled={disabled}
+                    disabled={disabled || accessLocked}
                     wide
                   >
                     {choice.label}
@@ -444,7 +444,7 @@ export function RunSettingsPanel({
                     key={choice.value}
                     active={settings.vertexProminent === choice.value}
                     onClick={() => onUpdate({ vertexProminent: choice.value })}
-                    disabled={disabled}
+                    disabled={disabled || accessLocked}
                     wide
                   >
                     {choice.label}
@@ -459,7 +459,13 @@ export function RunSettingsPanel({
                 keep being refused, that is why.
               </p>
             </Field>
-            <VertexFiltersField settings={settings} onUpdate={onUpdate} disabled={disabled} />
+            {/* (an edit under way in the studio keeps the settings it started with, as a run does) */}
+            <VertexFiltersField
+              settings={settings}
+              onUpdate={onUpdate}
+              disabled={disabled || accessLocked}
+              underWay={disabled ? 'run' : accessLocked ? 'edit' : null}
+            />
           </>
         )}
 

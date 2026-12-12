@@ -19,6 +19,8 @@ interface Props {
   settings: Settings
   onUpdate: (patch: Partial<Settings>) => void
   disabled: boolean
+  // What is under way and keeps the settings it started with (these are locked meanwhile)
+  underWay: 'run' | 'edit' | null
 }
 
 const FILTERS = [
@@ -31,7 +33,7 @@ const ALL = TEXT_HARMS.length + IMAGE_HARMS.length
 // Vertex AI's content filters, and — for all the filters a request has a say
 // in, the people settings included — a check of what the next request says
 // against the least restrictive there is, and of what Google took last.
-export function VertexFiltersField({ settings, onUpdate, disabled }: Props) {
+export function VertexFiltersField({ settings, onUpdate, disabled, underWay }: Props) {
   useFiltersMemory()
   const modelId = settings.modelId
   const model = getModel(modelId)
@@ -61,7 +63,11 @@ export function VertexFiltersField({ settings, onUpdate, disabled }: Props) {
     { name: 'Content filters', value: content.value, least: content.least, why: content.why },
   ]
   const notLeast = rows.filter((row) => !row.least)
-  const others = filtersModels().filter((id) => id !== modelId)
+  // The other models used from this tab, each with what its next request says
+  const others = filtersModels()
+    .filter((id) => id !== modelId)
+    .map((id) => ({ id, label: getModel(id).label, sent: filtersSent(id)!, now: contentFiltersNow(settings.vertexFilters, id) }))
+  const othersLess = off && others.some((other) => !other.now.least)
 
   return (
     <Field label="Content filters">
@@ -83,10 +89,17 @@ export function VertexFiltersField({ settings, onUpdate, disabled }: Props) {
         adjustable filters in all.{' '}
         {!off
           ? 'Nothing is said about them, so Google’s default applies — which may be stricter: Google does not state it for these models.'
-          : content.least
-            ? 'Each is set to OFF with every Vertex AI request, edits in the studio and painted edits included.'
-            : `Asked for as OFF — but ${model.label} did not take that in this tab: see below.`}
+          : !content.least
+            ? `Asked for as OFF — but ${model.label} did not take that in this tab: see below.`
+            : othersLess
+              ? `Each is set to OFF with every Vertex AI request to ${model.label} — but another model used from this tab did not take that: see below.`
+              : 'Each is set to OFF with every Vertex AI request, edits in the studio and painted edits included.'}
       </p>
+      {underWay && (
+        <p data-filters-locked className="mt-1 text-[10px] leading-snug text-zinc-500">
+          The {underWay} under way keeps the settings it started with. These can be changed once it has ended.
+        </p>
+      )}
 
       <div data-filters-check className="mt-2 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
         <p className="text-[11px] font-medium text-zinc-300">What the next request to {model.label} says</p>
@@ -122,16 +135,34 @@ export function VertexFiltersField({ settings, onUpdate, disabled }: Props) {
         <Taken modelId={modelId} settings={settings} />
 
         {others.length > 0 && (
-          <div data-filters-others className="mt-1.5 border-t border-zinc-800 pt-1.5 text-[10px] leading-snug">
-            <p className="text-zinc-400">Other models used from this tab — what Google last took:</p>
-            <ul className="mt-0.5 space-y-0.5">
-              {others.map((id) => {
-                const sent = filtersSent(id)!
-                const less = sent.asked && sent.form !== 0
+          <div
+            data-filters-others={othersLess ? 'less' : 'least'}
+            className="mt-1.5 border-t border-zinc-800 pt-1.5 text-[10px] leading-snug"
+          >
+            <p className="text-zinc-400">Other models used from this tab (in the studio, or here before):</p>
+            <ul className="mt-0.5 space-y-1">
+              {others.map(({ id, label, sent, now }) => {
+                const less = off && !now.least
                 return (
-                  <li key={id} className={less ? 'text-amber-400' : 'text-zinc-300'}>
-                    {getModel(id).label} ({clock(sent.at)}) — {safetyWords(sent)}
-                    {less ? ', less than asked for' : ''}
+                  <li key={id} data-filters-other={id}>
+                    <span className={less ? 'text-amber-400' : 'text-zinc-300'}>
+                      {label} — the next request says <code>{now.value}</code>
+                      {less ? `: ${now.why}.` : off ? ' (least restrictive).' : '.'}
+                    </span>{' '}
+                    <span className="text-zinc-500">
+                      Google last took ({clock(sent.at)}): <code>{safetyWords(sent)}</code>.
+                    </span>
+                    {less && (
+                      <button
+                        type="button"
+                        data-filters-again-other={id}
+                        onClick={() => askFiltersAfresh(id)}
+                        disabled={disabled}
+                        className="ml-1 rounded border border-zinc-700 px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+                      >
+                        Ask with OFF again
+                      </button>
+                    )}
                   </li>
                 )
               })}
