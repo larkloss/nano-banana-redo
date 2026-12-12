@@ -300,6 +300,9 @@ const HARM_WORDS: Record<string, string> = {
   HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT: 'dangerous content (picture)',
 }
 
+// A body with nothing of Google's in it: empty, or a page from something in between
+class NothingRead extends Error {}
+
 // An answer as it arrives: one JSON object — or, from a streamed request, a
 // row of them ("data:" events, or a JSON array), whose parts belong together
 function readAnswer(text: string): ApiResponse {
@@ -332,6 +335,7 @@ function readAnswer(text: string): ApiResponse {
       }
     }
   }
+  if (chunks.length === 0 && unreadable === null) throw new NothingRead()
   const parts: ApiPart[] = []
   const whole: ApiResponse = { candidates: [{ content: { parts } }] }
   for (const chunk of chunks) {
@@ -431,6 +435,8 @@ export async function vertexGenerate(
     status: number
     text: string
     inStream?: boolean
+    // (a 200 with nothing of Google's in it)
+    nothing?: boolean
     answer?: ApiResponse
     images?: ParsedImagePart[]
   }
@@ -444,13 +450,8 @@ export async function vertexGenerate(
       if (signal.aborted) throw err
       // (a connection lost half-way is for the retry engine: tried again)
       if (err instanceof TypeError) throw err
-      return { status: 200, text: '' }
+      return { status: 200, text: '', nothing: err instanceof NothingRead }
     }
-    // (a 200 with nothing of an answer in it — an empty body, a page from
-    // something in between — was not read either)
-    const first = answer.candidates?.[0]
-    const nothing = !first?.content?.parts?.length && !first?.finishReason && !first?.finishMessage
-    if (nothing && !answer.promptFeedback && !answer.error) return { status: 200, text: '' }
     // The model's thinking arrives as parts of its own (Gemini 3 Pro Image
     // even sends the pictures it tried on the way): not results
     const images = (answer.candidates?.[0]?.content?.parts ?? [])
@@ -512,7 +513,12 @@ export async function vertexGenerate(
     fail(reply.status, reply.text, payload)
   }
   const answer = reply.answer
-  if (!answer) return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
+  // Not read: nothing is written down as taken. (A stream that ends with
+  // nothing in it was cut off.)
+  if (!answer) {
+    const cut = reply.nothing && options.stream
+    return { images: [], finishReason: 'STOP', text: cut ? 'the answer was cut off' : 'the answer could not be read' }
+  }
   const images = reply.images ?? []
   const candidate = answer.candidates?.[0]
   const ratings = [...(answer.promptFeedback?.safetyRatings ?? []), ...(candidate?.safetyRatings ?? [])]

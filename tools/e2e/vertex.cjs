@@ -1315,6 +1315,8 @@ const image = (call) => config(call).imageConfig || {}
       people: await chip(p, 'Adults only').isDisabled(),
       prominent: await chip(p, 'Blocked').isDisabled(),
       filters: await chip(p, 'Google’s default').isDisabled(),
+      // (a settings file opened or reloaded would replace all three)
+      file: await p.locator('aside button', { hasText: /^Open…$/ }).isDisabled(),
       line: await p.locator('aside [data-filters-locked]').innerText().catch(() => ''),
     })
     const free = await lock()
@@ -1330,7 +1332,7 @@ const image = (call) => config(call).imageConfig || {}
     net.held.splice(0).forEach((release) => release())
     await p.waitForFunction(() => !document.querySelector('aside [data-filters-locked]'), null, { timeout: 30000 })
     const freeAgain = await lock()
-    check('while a studio edit goes on with the studio closed, People, Prominent people and Content filters are locked, with a line saying why — so the check cannot promise what that edit does not send', !free.people && !free.prominent && !free.filters && !free.line && locked.people && locked.prominent && locked.filters && /The edit under way keeps the settings it started with/.test(locked.line) && stillOff === '8 × OFF' && !freeAgain.people && !freeAgain.filters && !freeAgain.line && same(net.vertex[net.vertex.length - 1].body.safetySettings, ALL_OFF), JSON.stringify(locked))
+    check('while a studio edit goes on with the studio closed, People, Prominent people and Content filters — and opening a settings file — are locked, with a line saying why — so the check cannot promise what that edit does not send', !free.people && !free.prominent && !free.filters && !free.file && !free.line && locked.people && locked.prominent && locked.filters && locked.file && !freeAgain.file && /The edit under way keeps the settings it started with/.test(locked.line) && stillOff === '8 × OFF' && !freeAgain.people && !freeAgain.filters && !freeAgain.line && same(net.vertex[net.vertex.length - 1].body.safetySettings, ALL_OFF), JSON.stringify(locked))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
@@ -1349,7 +1351,21 @@ const image = (call) => config(call).imageConfig || {}
     const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { attemptsCap: 1 } })
     net.script.push({ raw: '<html><body>502 Bad Gateway</body></html>' })
     const bar = await run(p)
-    check('a 200 that holds no answer at all is not written down as a request Google took', net.vertex.length === 1 && /came back unreadable/.test(bar) && (await sentKind(p)) === 'none' && (await row(p, 'Content filters')) === '8 × OFF', short(bar, 140))
+    check('a 200 that holds nothing of Google’s is not written down as a request Google took', net.vertex.length === 1 && /came back unreadable/.test(bar) && (await sentKind(p)) === 'none' && (await row(p, 'Content filters')) === '8 × OFF', short(bar, 140))
+    // … while an answer of Google's with nothing in it is one: the request was taken
+    net.script.push(named(NOT_OFF), { raw: JSON.stringify({ candidates: [], usageMetadata: { promptTokenCount: 3 }, modelVersion: 'x', responseId: 'r1' }) })
+    const empty = await run(p)
+    const emptyText = await sentBox(p).innerText()
+    check('an answer of Google’s that holds no picture and no reason is still a request Google took: written down, and a refusal of “OFF” before it remembered', net.vertex.length === 3 && same(net.vertex[2].body.safetySettings, ALL_NONE) && (await sentKind(p)) === 'fewer' && /safetySettings — 8 × BLOCK_NONE/.test(emptyText) && (await row(p, 'Content filters')) === '8 × BLOCK_NONE' && !/unreadable/.test(empty), `${short(empty, 100)} · ${short(emptyText, 120)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // A 4K stream that ends with nothing in it
+    const { p, net, errors, context } = await open(browser, helper, pictures, { settings: { imageSize: '4K', attemptsCap: 1 } })
+    net.script.push({ raw: ' ' })
+    const bar = await run(p)
+    check('a 4K stream that ends with nothing in it is said to be cut off — and is not written down as taken', net.vertex.length === 1 && /cut off before the picture came/.test(bar) && (await sentKind(p)) === 'none', short(bar, 140))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }

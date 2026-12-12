@@ -128,7 +128,7 @@ Good to know:
   the project ID in use), the panel and the studio's Vertex note say so in amber, and a
   button asks with `OFF` again. Other models used from the tab (in the studio, say) are
   listed with what their next request says. While a run or a studio edit is under way the
-  three settings are locked: it keeps the ones it started with.
+  three settings — and opening a settings file — are locked: it keeps what it started with.
   "Took" means Google did not turn the request away — a picture can still be refused: nobody
   can turn off Google's filters for child safety, for personal data and for what its policy
   forbids outright (sexually explicit pictures among it), or the model's own refusals. With

@@ -108,7 +108,8 @@ export function RunSettingsPanel({
             onGrantPermission={() => void sync.grantPermission()}
             onDisconnect={() => void sync.disconnect()}
             onPull={() => void sync.pullNow()}
-            disabled={disabled}
+            // (a file opened or reloaded replaces the settings: not under a run, or an edit in the studio)
+            disabled={disabled || accessLocked}
           />
         </Section>
       )}

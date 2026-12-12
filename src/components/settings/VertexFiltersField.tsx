@@ -136,7 +136,7 @@ export function VertexFiltersField({ settings, onUpdate, disabled, underWay }: P
 
         {others.length > 0 && (
           <div
-            data-filters-others={othersLess ? 'less' : 'least'}
+            data-filters-others={!off ? 'default' : othersLess ? 'less' : 'least'}
             className="mt-1.5 border-t border-zinc-800 pt-1.5 text-[10px] leading-snug"
           >
             <p className="text-zinc-400">Other models used from this tab (in the studio, or here before):</p>
