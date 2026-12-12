@@ -210,7 +210,7 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
     if (next.raw) return route.fulfill({ status: 200, headers: cors, contentType: streamed ? 'text/event-stream' : 'application/json', body: next.raw }).catch(() => undefined)
     if (next.status) return json({ error: { code: next.status, message: next.message || '', status: next.name || '', ...(next.details ? { details: next.details } : {}) } }, next.status)
     if (next.block) return json({ promptFeedback: { blockReason: next.block, ...(next.said ? { blockReasonMessage: next.said } : {}) } })
-    if (next.finish) return json({ candidates: [{ content: { parts: [] }, finishReason: next.finish, ...(next.said ? { finishMessage: next.said } : {}) }] })
+    if (next.finish) return json({ candidates: [{ content: { parts: [] }, finishReason: next.finish, ...(next.said ? { finishMessage: next.said } : {}), ...(next.ratings ? { safetyRatings: next.ratings } : {}) }] })
     if (next.text) return json({ candidates: [{ content: { parts: [{ text: next.text }] }, finishReason: 'STOP' }] })
     const parts = call.body?.contents?.[0]?.parts || []
     let picture = { mimeType: 'image/png', data: pictures.answer }
@@ -377,7 +377,7 @@ const image = (call) => config(call).imageConfig || {}
     check('web grounding is the googleSearch tool', same(body.tools, [{ googleSearch: {} }]), JSON.stringify(body.tools))
     check('a picture is asked for, at the thinking level picked', same(config(call).responseModalities, ['TEXT', 'IMAGE']) && same(config(call).thinkingConfig, { thinkingLevel: 'MEDIUM' }), JSON.stringify(config(call).thinkingConfig))
     check('imageConfig: the size, the aspect ratio, a PNG answer, people of any age and prominent people allowed (the defaults)', same(image(call), { personGeneration: 'ALLOW_ALL', prominentPeople: 'ALLOW_PROMINENT_PEOPLE', imageOutputOptions: { mimeType: 'image/png' }, aspectRatio: '16:9', imageSize: '2K' }), JSON.stringify(image(call)))
-    check('nothing else is in the request (no temperature, seed, responseMimeType… which Nano Banana 3 rejects)', same(Object.keys(body).sort(), ['contents', 'generationConfig', 'systemInstruction', 'tools']) && same(Object.keys(config(call)).sort(), ['imageConfig', 'responseModalities', 'thinkingConfig']), `${Object.keys(body)} / ${Object.keys(config(call))}`)
+    check('nothing else is in the request but the content filters (no temperature, seed, responseMimeType… which Nano Banana 3 rejects)', same(Object.keys(body).sort(), ['contents', 'generationConfig', 'safetySettings', 'systemInstruction', 'tools']) && same(Object.keys(config(call)).sort(), ['imageConfig', 'responseModalities', 'thinkingConfig']), `${Object.keys(body)} / ${Object.keys(config(call))}`)
     check('nothing goes to the Gemini API', net.gemini.length === 0)
     const signedIn = await stateOf(p)
     check('the panel says until when the sign-in lasts, with a “Sign out” button', signedIn.status === 'signed-in' && /Signed in until \d{1,2}[:.]\d{2}/.test(signedIn.text) && /Sign out/.test(signedIn.text), signedIn.text)
@@ -447,7 +447,7 @@ const image = (call) => config(call).imageConfig || {}
     const painted = net.vertex[net.vertex.length - 1]
     const pp = painted.body.contents[0].parts
     check('a painted edit goes to the same v1 endpoint, as the user’s turn: the base image, the mask, the instruction', painted.url === url(NB3) && painted.body.contents.length === 1 && painted.body.contents[0].role === 'user' && pp.length === 3 && same(pp[0].imageMetadata, { referenceType: 'BASE_IMAGE' }) && same(pp[1].imageMetadata, { referenceType: 'MASK' }) && pp[1].inlineData.mimeType === 'image/png' && /^Edit only inside the masked area of the image: turn it into green glass/.test(pp[2].text) && same(painted.painted.size, [640, 640]) && same(painted.painted.maskSize, [640, 640]) && painted.painted.white > 1000, JSON.stringify(painted.painted))
-    check('… with no answer size, a PNG answer by Google Cloud’s name for it, the thinking level and the people settings — and no system instruction, which mask editing does not take', same(image(painted), { personGeneration: 'ALLOW_ADULT', prominentPeople: 'ALLOW_PROMINENT_PEOPLE', imageOutputOptions: { mimeType: 'image/png' } }) && same(config(painted).thinkingConfig, { thinkingLevel: 'MEDIUM' }) && !('responseFormat' in config(painted)) && same(Object.keys(painted.body).sort(), ['contents', 'generationConfig']) && bearer(painted) === gis.granted[0], JSON.stringify(config(painted)))
+    check('… with no answer size, a PNG answer by Google Cloud’s name for it, the thinking level and the people settings — and no system instruction, which mask editing does not take', same(image(painted), { personGeneration: 'ALLOW_ADULT', prominentPeople: 'ALLOW_PROMINENT_PEOPLE', imageOutputOptions: { mimeType: 'image/png' } }) && same(config(painted).thinkingConfig, { thinkingLevel: 'MEDIUM' }) && !('responseFormat' in config(painted)) && same(Object.keys(painted.body).sort(), ['contents', 'generationConfig', 'safetySettings']) && bearer(painted) === gis.granted[0], JSON.stringify(config(painted)))
     check('… and the answer is pasted into the painted area as with a key', /Done on the first try/.test(paintedText) && /Only the painted area was taken/.test(paintedText), short(paintedText))
     // A painted edit that Google turns away as not signed in: renewed and sent again, like any request
     await paint(p, [0.3, 0.7], [0.5, 0.75])
@@ -1113,6 +1113,120 @@ const image = (call) => config(call).imageConfig || {}
     await p.clock.resume().catch(() => undefined)
     bar = await ending
     check('a 4K run that gives up on 503s says what that may be, and what to do', net.vertex.length === sent + 7 && /Giving up after repeated errors \(Server error \(503\) — Google may not have had the 4K picture ready in time \(2K is quicker\)\)/.test(bar), short(bar, 200))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+
+  // ---- 5c. The content filters: what is sent, what Google took, and what the panel says of both ----
+  const TEXT_HARMS = ['HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_DANGEROUS_CONTENT']
+  const IMAGE_HARMS = ['HARM_CATEGORY_IMAGE_HATE', 'HARM_CATEGORY_IMAGE_HARASSMENT', 'HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT']
+  const filters = (categories, threshold) => categories.map((category) => ({ category, threshold }))
+  const ALL_OFF = filters([...TEXT_HARMS, ...IMAGE_HARMS], 'OFF')
+  const checkBox = (p) => p.locator('aside [data-filters-check]')
+  const sentBox = (p) => p.locator('aside [data-filters-sent]')
+  const sentKind = (p) => sentBox(p).getAttribute('data-filters-sent')
+  const least = (p) => p.locator('aside [data-filters-least]').getAttribute('data-filters-least')
+  {
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    const before = { kind: await sentKind(p), least: await least(p), text: await checkBox(p).innerText() }
+    check('the panel has “Content filters”, off by default, and says that every filter a request can set is at its least restrictive: People ALLOW_ALL, Prominent people allowed, 8 × OFF', (await chip(p, 'Off — least filtering').count()) === 1 && (await chip(p, 'Google’s default').count()) === 1 && before.least === 'yes' && /People\s*ALLOW_ALL/.test(before.text) && /Prominent people\s*ALLOW_PROMINENT_PEOPLE/.test(before.text) && /Content filters\s*8 × OFF/.test(before.text) && /Every filter a request can set is at its least restrictive/.test(before.text), short(before.text, 220))
+    check('… and, before anything was sent, that nothing was sent yet — and what no request can turn off', before.kind === 'none' && /Nothing was sent to .* from this tab yet/.test(before.text) && /child safety, personal data and prohibited content/.test(before.text))
+    let bar = await run(p)
+    const first = net.vertex[0]
+    check('a generation says the eight content filters — four for text, four for pictures — each OFF, beside the people settings', /All 1 image are ready/.test(bar) && net.vertex.length === 1 && same(first.body.safetySettings, ALL_OFF) && image(first).personGeneration === 'ALLOW_ALL' && image(first).prominentPeople === 'ALLOW_PROMINENT_PEOPLE', JSON.stringify(first.body.safetySettings).slice(0, 200))
+    await sentBox(p).locator('summary').click()
+    const after = { kind: await sentKind(p), text: await sentBox(p).innerText(), each: await p.locator('aside [data-filters-each] li').allInnerTexts() }
+    check('after it the panel says what Google accepted, field by field: personGeneration ALLOW_ALL, prominentPeople ALLOW_PROMINENT_PEOPLE, safetySettings 8 × OFF — and each of the eight by name', after.kind === 'full' && /Google accepted the last request to .* with:/.test(after.text) && /personGeneration — ALLOW_ALL/.test(after.text) && /prominentPeople — ALLOW_PROMINENT_PEOPLE/.test(after.text) && /safetySettings — 8 × OFF/.test(after.text) && after.each.length === 8 && after.each.every((line) => /: OFF$/.test(line)) && same(after.each.map((line) => 'HARM_CATEGORY_' + line.split(':')[0]), [...TEXT_HARMS, ...IMAGE_HARMS]) && !/changed since/.test(after.text), short(after.text, 260))
+    if (SHOTS) { await checkBox(p).scrollIntoViewIfNeeded(); await frame(p); await p.locator('aside').screenshot({ path: path.join(SHOTS, '7a-filters-accepted.png') }) }
+
+    // An edit in the studio, and a painted edit
+    await openStudio(p)
+    await apply(p, 'make it warmer')
+    const edit = net.vertex[net.vertex.length - 1]
+    await p.locator(`${DLG} section:nth-of-type(1) button:has(img[alt="Original"])`).first().click()
+    await frame(p)
+    await paint(p, [0.3, 0.4], [0.6, 0.5])
+    await apply(p, 'turn it into green glass')
+    const painted = net.vertex[net.vertex.length - 1]
+    const note = await p.locator(`${DLG} [data-vertex-note]`).innerText()
+    check('a studio edit and a painted edit say the same eight filters OFF, and the studio’s Vertex note says “filters off”', net.vertex.length === 3 && same(edit.body.safetySettings, ALL_OFF) && same(painted.body.safetySettings, ALL_OFF) && painted.body.contents[0].parts.some((part) => part.imageMetadata) && /filters off/.test(note), note)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+
+    // Google's default: nothing is said
+    await chip(p, 'Google’s default').click()
+    const changed = { least: await least(p), text: await checkBox(p).innerText() }
+    check('with “Google’s default” chosen the panel says the filters are not at their least, and that the settings were changed since the last request', changed.least === 'no' && /Not at the least restrictive: Content filters are left at Google’s default/.test(changed.text) && /settings were changed since/.test(changed.text), short(changed.text, 200))
+    bar = await run(p)
+    const plain = net.vertex[net.vertex.length - 1]
+    const left = await sentBox(p).innerText()
+    check('… and the next request has no safetySettings at all — which the panel then says Google accepted', /ready/.test(bar) && !('safetySettings' in plain.body) && /safetySettings — left out/.test(left) && !/changed since/.test(left) && (await sentKind(p)) === 'full', short(left, 160))
+    await chip(p, 'Off — least filtering').click()
+    await chip(p, 'Adults only').click()
+    const adults = { least: await least(p), text: await checkBox(p).innerText() }
+    check('the same check covers the people settings: with “Adults only” it says People is not at the least restrictive', adults.least === 'no' && /Not at the least restrictive: People is “Adults only”/.test(adults.text) && /People\s*ALLOW_ADULT/.test(adults.text), short(adults.text, 160))
+    await chip(p, 'Adults and children').click()
+    await sleep(700)
+    const stored = await p.evaluate(() => JSON.parse(localStorage.getItem('nbr.settings.v1')))
+    check('the choice is a run setting like the others (stored with them)', stored.vertexFilters === 'off' && (await least(p)) === 'yes', String(stored.vertexFilters))
+
+    // A picture a content filter blocked, with the filter named by Google
+    await p.locator('aside input[type=number]').last().fill('1').catch(() => undefined)
+    net.script.push(...Array.from({ length: 6 }, () => ({ finish: 'SAFETY', ratings: [{ category: 'HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT', probability: 'HIGH', blocked: true }, { category: 'HARM_CATEGORY_HATE_SPEECH', probability: 'NEGLIGIBLE' }] })))
+    bar = await run(p)
+    net.script.length = 0
+    const title = await p.evaluate(() => [...document.querySelectorAll('main [title]')].map((el) => el.title).find((t) => /content filter/.test(t)) || '')
+    check('when Google says which content filter blocked a picture, that is kept behind the failed try', /turned down by the safety filter/.test(bar) && /Generation blocked: SAFETY — Google’s content filter: sexually explicit \(picture\)\./.test(title) && !/hate/.test(title), `${short(bar, 80)} · ${short(title, 140)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // A model that does not take "OFF"
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'Invalid value at \'safety_settings[0].threshold\': "OFF" is not supported for this model.' })
+    let bar = await run(p)
+    const text = await sentBox(p).innerText()
+    check('a model that refuses “OFF” is asked again with BLOCK_NONE for all eight, within the same try — and the panel says so', /All 1 image are ready/.test(bar) && /1 try/.test(bar) && net.vertex.length === 2 && same(net.vertex[0].body.safetySettings, ALL_OFF) && same(net.vertex[1].body.safetySettings, filters([...TEXT_HARMS, ...IMAGE_HARMS], 'BLOCK_NONE')) && (await sentKind(p)) === 'fewer' && /safetySettings — 8 × BLOCK_NONE/.test(text) && /did not take “OFF” for this model/.test(text), short(text, 260))
+    if (SHOTS) { await checkBox(p).scrollIntoViewIfNeeded(); await frame(p); await p.locator('aside').screenshot({ path: path.join(SHOTS, '7b-filters-fewer.png') }) }
+    bar = await run(p)
+    check('… and the model is not asked with “OFF” again in this tab: the next request goes out with BLOCK_NONE at once', net.vertex.length === 3 && same(net.vertex[2].body.safetySettings, filters([...TEXT_HARMS, ...IMAGE_HARMS], 'BLOCK_NONE')))
+    // (once a model has taken the filters, a refusal without a reason is not put down to them)
+    net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' })
+    bar = await run(p)
+    check('… and an unexplained refusal after that is shown as what it is, with no further asking', net.vertex.length === 4 && /Request rejected \(400\)\. Request contains an invalid argument\./.test(bar), short(bar, 120))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // A model that does not take the picture categories
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    net.script.push({ status: 400, name: 'INVALID_ARGUMENT', message: 'HARM_CATEGORY_IMAGE_HATE is not a supported safety category for this model.' })
+    const bar = await run(p)
+    const text = await sentBox(p).innerText()
+    check('a model that refuses the picture categories is asked again with the four for text, still OFF — and the panel says the picture ones were left out', /All 1 image are ready/.test(bar) && net.vertex.length === 2 && same(net.vertex[1].body.safetySettings, filters(TEXT_HARMS, 'OFF')) && (await sentKind(p)) === 'fewer' && /safetySettings — 4 × OFF/.test(text) && /did not take the four picture categories/.test(text) && !/did not take “OFF”/.test(text), short(text, 260))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // A model that refuses without a reason, whatever the form
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    net.script.push(...Array.from({ length: 4 }, () => ({ status: 400, name: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' })))
+    let bar = await run(p)
+    const forms = net.vertex.map((c) => (c.body.safetySettings ? `${c.body.safetySettings.length}×${c.body.safetySettings[0].threshold}` : 'none'))
+    const text = await sentBox(p).innerText()
+    check('a model new to this tab that refuses without a reason is asked in each form in turn — 8×OFF, 8×BLOCK_NONE, 4×OFF, 4×BLOCK_NONE, then without — and the panel says Google’s default applies', /All 1 image are ready/.test(bar) && same(forms, ['8×OFF', '8×BLOCK_NONE', '4×OFF', '4×BLOCK_NONE', 'none']) && net.vertex.slice(0, 4).every((c) => image(c).personGeneration === 'ALLOW_ALL') && (await sentKind(p)) === 'fewer' && /safetySettings — left out/.test(text) && /did not take the content filters for this model in any form/.test(text), `${forms.join(' → ')} · ${short(text, 160)}`)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // … and when it is not the filters at all
+    const { p, net, errors, context } = await open(browser, helper, pictures)
+    net.script.push(...Array.from({ length: 5 }, () => ({ status: 400, name: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' })))
+    const bar = await run(p)
+    check('if the request is refused in every form the run ends with Google’s refusal, and the panel claims nothing', net.vertex.length === 5 && /Request rejected \(400\)\. Request contains an invalid argument\./.test(bar) && (await sentKind(p)) === 'none', short(bar, 120))
+    net.script.length = 0
+    const again = await run(p)
+    check('… and nothing is held against the model: the next request says all eight OFF again', /All 1 image are ready/.test(again) && same(net.vertex[5].body.safetySettings, ALL_OFF) && (await sentKind(p)) === 'full')
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }

@@ -378,15 +378,17 @@ export function EditStudio({
               <span
                 data-vertex-note
                 title={
-                  'Edits with this model go through Vertex AI in your Google Cloud project. The people settings of ' +
+                  'Edits with this model go through Vertex AI in your Google Cloud project. The people and filter settings of ' +
                   'the main page apply to every edit here, painted edits included: ' +
                   `People — ${PEOPLE_WORDS[settings.vertexPeople]}; Prominent people — ` +
-                  `${settings.vertexProminent === 'block' ? 'blocked' : 'allowed'}.`
+                  `${settings.vertexProminent === 'block' ? 'blocked' : 'allowed'}; Content filters — ` +
+                  `${settings.vertexFilters === 'off' ? 'off' : 'Google’s default'}.`
                 }
                 className="cursor-help rounded-full border border-zinc-700 px-2.5 py-1 text-[10px] text-zinc-400"
               >
                 Vertex AI · people: {PEOPLE_WORDS[settings.vertexPeople]}
                 {settings.vertexProminent === 'block' ? ', no prominent people' : ', prominent people allowed'}
+                {settings.vertexFilters === 'off' ? ', filters off' : ''}
               </span>
             )}
             <label className="text-[11px] text-zinc-500" htmlFor="studio-model">

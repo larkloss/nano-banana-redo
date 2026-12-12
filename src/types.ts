@@ -32,6 +32,9 @@ export type ThinkingChoice = 'minimal' | 'medium' | 'high'
 export type VertexPeople = 'all' | 'adult' | 'model'
 // … and imageConfig.prominentPeople
 export type VertexProminent = 'allow' | 'block'
+// Vertex AI's content filters (safetySettings): every category a request
+// can set turned off, or nothing said so that Google's default applies
+export type VertexFilters = 'off' | 'default'
 
 export interface Settings {
   modelId: string
@@ -54,6 +57,9 @@ export interface Settings {
   // such fields)
   vertexPeople: VertexPeople
   vertexProminent: VertexProminent
+  // … and the content filters (hate, harassment, sexually explicit,
+  // dangerous content — for text and for pictures)
+  vertexFilters: VertexFilters
   // Overrides the selected non-Gemini preset's ID — lets a brand-new model be used
   // by typing its ID, without waiting for a code change. Empty = use preset.
   xaiModelId: string

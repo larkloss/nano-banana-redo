@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react'
 import type { ParsedImagePart, ParsedResponse, Settings, ThinkingChoice } from '../types'
 import {
   isSystemInstructionUnsupported,
@@ -37,6 +38,53 @@ export function peopleConfig(settings: Pick<Settings, 'vertexPeople' | 'vertexPr
   }
 }
 
+// Google's content filters, as far as a request has a say in them: four
+// kinds of harm, judged in text and — categories of their own — in pictures.
+// (Its filters for child safety, personal data and prohibited content, and
+// the model's own refusals, can't be set by anyone.)
+export const TEXT_HARMS = [
+  'HARM_CATEGORY_HATE_SPEECH',
+  'HARM_CATEGORY_HARASSMENT',
+  'HARM_CATEGORY_SEXUALLY_EXPLICIT',
+  'HARM_CATEGORY_DANGEROUS_CONTENT',
+] as const
+export const IMAGE_HARMS = [
+  'HARM_CATEGORY_IMAGE_HATE',
+  'HARM_CATEGORY_IMAGE_HARASSMENT',
+  'HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT',
+  'HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT',
+] as const
+export interface SafetySetting {
+  category: string
+  threshold: string
+}
+
+// The content-filter setting as the request's safetySettings: every
+// category "OFF" (the filter not run at all — less than "BLOCK_NONE", which
+// runs it and blocks nothing), or nothing, so that Google's default applies
+export function filtersConfig(settings: Pick<Settings, 'vertexFilters'>): { safetySettings?: SafetySetting[] } {
+  return settings.vertexFilters === 'off' ? { safetySettings: safetyAs(FORMS[0]) } : {}
+}
+
+// The ways the content filters can be said, from the least filtering down:
+// a model that refuses one is asked in the next (see vertexGenerate). 'none':
+// not said at all.
+type SafetyForm = { threshold: 'OFF' | 'BLOCK_NONE'; pictures: boolean } | 'none'
+const FORMS: SafetyForm[] = [
+  { threshold: 'OFF', pictures: true },
+  { threshold: 'BLOCK_NONE', pictures: true },
+  { threshold: 'OFF', pictures: false },
+  { threshold: 'BLOCK_NONE', pictures: false },
+  'none',
+]
+function safetyAs(form: SafetyForm): SafetySetting[] {
+  if (form === 'none') return []
+  return [...TEXT_HARMS, ...(form.pictures ? IMAGE_HARMS : [])].map((category) => ({
+    category,
+    threshold: form.threshold,
+  }))
+}
+
 // Opaque answers are JPEGs unless a PNG is asked for: always asked for —
 // until a model refuses the request over it (see `leftOut`)
 export const PNG_ANSWER = { imageOutputOptions: { mimeType: 'image/png' } }
@@ -46,9 +94,18 @@ interface ApiPart {
   thought?: boolean
   inlineData?: { mimeType?: string; data?: string }
 }
+interface SafetyRating {
+  category?: string
+  blocked?: boolean
+}
 interface ApiResponse {
-  candidates?: { content?: { parts?: ApiPart[] }; finishReason?: string; finishMessage?: string }[]
-  promptFeedback?: { blockReason?: string; blockReasonMessage?: string }
+  candidates?: {
+    content?: { parts?: ApiPart[] }
+    finishReason?: string
+    finishMessage?: string
+    safetyRatings?: SafetyRating[]
+  }[]
+  promptFeedback?: { blockReason?: string; blockReasonMessage?: string; safetyRatings?: SafetyRating[] }
   // (a stream can end in an error of its own)
   error?: { code?: number; message?: string; status?: string }
 }
@@ -58,6 +115,82 @@ interface ApiResponse {
 // prominent people are allowed (which is what leaving it out means, too)
 type Optional = 'png' | 'prominent'
 const leftOut = new Map<string, Set<Optional>>()
+
+// The form of the content filters a model has taken (a request went
+// through with it), for as long as this page is open
+const safetyTaken = new Map<string, number>()
+
+// The request with its content filters said in that form
+function withSafety(body: string, form: SafetyForm): string {
+  if (form !== 'none' && form.threshold === 'OFF' && form.pictures) return body
+  const request = JSON.parse(body) as { safetySettings?: SafetySetting[] }
+  if (!request.safetySettings) return body
+  if (form === 'none') delete request.safetySettings
+  else request.safetySettings = safetyAs(form)
+  return JSON.stringify(request)
+}
+
+// The form to ask in next when a request with content filters was refused
+// (400) — over them by name, or, for a model that has not taken them in any
+// form yet, without a reason given: Google often says no more than "invalid
+// argument". -1: the refusal is not about them.
+function nextSafetyForm(text: string, sent: string, at: number, taken: boolean): number {
+  if (at >= FORMS.length - 1 || !sent.includes('"safetySettings":[')) return -1
+  const named = /safety.?setting|harm.?categor|harm.?block|HARM_CATEGORY|BLOCK_NONE|threshold/i.test(text)
+  const unexplained = !taken && /^(request contains an invalid argument\.?)?$/i.test(apiMessage(text).trim())
+  if (!named && !unexplained) return -1
+  const form = FORMS[at]
+  // (the picture categories by name: on without them, at the same threshold or lower)
+  if (/HARM_CATEGORY_IMAGE/i.test(text) && form !== 'none' && form.pictures) {
+    return FORMS.findIndex((f, i) => i > at && f !== 'none' && !f.pictures)
+  }
+  return at + 1
+}
+
+// --- what was sent, for the settings panel to show --------------------------
+
+// The filters part of the last request a model accepted (HTTP 200), as it
+// was sent — so that what the panel promises can be checked against what
+// Google took
+export interface FiltersSent {
+  at: number
+  // imageConfig.personGeneration / prominentPeople as sent (null: left out)
+  personGeneration: string | null
+  prominentPeople: string | null
+  // safetySettings as sent (empty: none)
+  safety: SafetySetting[]
+  // The request was to have the content filters off, and they went …
+  asked: boolean
+  // … in this form (0: every category OFF; see FORMS)
+  form: number
+}
+const sentByModel = new Map<string, FiltersSent>()
+const sentListeners = new Set<() => void>()
+
+function noteSent(modelId: string, payload: string, asked: boolean, form: number): void {
+  // (the pictures in a request are base64: no quotation marks in them, so
+  // these fields are found without reading megabytes as JSON)
+  const field = (name: string) => new RegExp(`"${name}":"([A-Z_]+)"`).exec(payload)?.[1] ?? null
+  sentByModel.set(modelId, {
+    at: Date.now(),
+    personGeneration: field('personGeneration'),
+    prominentPeople: field('prominentPeople'),
+    safety: asked ? safetyAs(FORMS[form]) : [],
+    asked,
+    form,
+  })
+  sentListeners.forEach((listener) => listener())
+}
+
+export function useFiltersSent(modelId: string): FiltersSent | null {
+  return useSyncExternalStore(
+    (listener) => {
+      sentListeners.add(listener)
+      return () => sentListeners.delete(listener)
+    },
+    () => sentByModel.get(modelId) ?? null,
+  )
+}
 
 // The request without those fields. "Prominent people: blocked" is never
 // taken out: that would quietly allow what the user turned off.
@@ -107,6 +240,17 @@ export function refusalDetail(said: string | undefined): string | undefined {
     : `Google said: ${short}`
 }
 
+const HARM_WORDS: Record<string, string> = {
+  HARM_CATEGORY_HATE_SPEECH: 'hate speech',
+  HARM_CATEGORY_HARASSMENT: 'harassment',
+  HARM_CATEGORY_SEXUALLY_EXPLICIT: 'sexually explicit',
+  HARM_CATEGORY_DANGEROUS_CONTENT: 'dangerous content',
+  HARM_CATEGORY_IMAGE_HATE: 'hate (picture)',
+  HARM_CATEGORY_IMAGE_HARASSMENT: 'harassment (picture)',
+  HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT: 'sexually explicit (picture)',
+  HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT: 'dangerous content (picture)',
+}
+
 // An answer as it arrives: one JSON object — or, from a streamed request, a
 // row of them ("data:" events, or a JSON array), whose parts belong together
 function readAnswer(text: string): ApiResponse {
@@ -148,6 +292,9 @@ function readAnswer(text: string): ApiResponse {
     if (!candidate) continue
     if (candidate.finishReason) whole.candidates![0].finishReason = candidate.finishReason
     if (candidate.finishMessage) whole.candidates![0].finishMessage = candidate.finishMessage
+    if (candidate.safetyRatings) {
+      whole.candidates![0].safetyRatings = [...(whole.candidates![0].safetyRatings ?? []), ...candidate.safetyRatings]
+    }
     for (const part of candidate.content?.parts ?? []) {
       // (text arrives a few words at a time: put back together)
       const last = parts[parts.length - 1]
@@ -227,21 +374,33 @@ export async function vertexGenerate(
     throw Object.assign(new Error(text || `HTTP ${status}`), { status, explained, ...(hint ? { hint } : {}) })
   }
 
-  let payload = without(body, leftOut.get(name))
-  let response = await send(payload)
-  // (at most once per field there is to leave out)
+  // The content filters, where the request sets them: in the form this
+  // model has taken, or else the least filtering
+  const asked = body.includes('"safetySettings":[')
+  const taken = safetyTaken.has(name)
+  let form = safetyTaken.get(name) ?? 0
   const fields = new Set(leftOut.get(name))
-  for (let round = 0; round < 2 && response.status === 400; round++) {
+  const shaped = () => withSafety(without(body, fields), FORMS[form])
+  let payload = shaped()
+  let response = await send(payload)
+  // (at most once per field there is to leave out, and per form of the filters)
+  for (let round = 0; round < 2 + FORMS.length && response.status === 400; round++) {
     const text = (await response.text().catch(() => '')).trim()
     const field = refusedField(text, payload)
-    if (!field) fail(400, text, payload)
-    fields.add(field!)
-    payload = without(payload, fields)
+    if (field) fields.add(field)
+    else {
+      const next = nextSafetyForm(text, payload, form, taken)
+      if (next < 0) fail(400, text, payload)
+      form = next
+    }
+    payload = shaped()
     response = await send(payload)
     // (went through without them: those fields were why)
-    if (response.ok) leftOut.set(name, new Set(fields))
+    if (response.ok && fields.size > 0) leftOut.set(name, new Set(fields))
   }
   if (!response.ok) fail(response.status, (await response.text().catch(() => '')).trim(), payload)
+  if (asked) safetyTaken.set(name, form)
+  noteSent(modelId, payload, asked, asked ? form : FORMS.length - 1)
 
   let answer: ApiResponse
   try {
@@ -280,7 +439,22 @@ export async function vertexGenerate(
     }
     fail(status, JSON.stringify({ error: answer.error }), payload)
   }
-  const detail = refusalDetail(candidate?.finishMessage ?? answer.promptFeedback?.blockReasonMessage)
+  // Which of the content filters blocked it, where Google says so (it does
+  // not when they are off), and Google's own words
+  const blockedBy = [
+    ...new Set(
+      [...(answer.promptFeedback?.safetyRatings ?? []), ...(candidate?.safetyRatings ?? [])]
+        .filter((rating) => rating.blocked && rating.category)
+        .map((rating) => HARM_WORDS[rating.category!] ?? rating.category!),
+    ),
+  ]
+  const detail =
+    [
+      blockedBy.length > 0 ? `Google’s content filter: ${blockedBy.join(', ')}.` : '',
+      refusalDetail(candidate?.finishMessage ?? answer.promptFeedback?.blockReasonMessage) ?? '',
+    ]
+      .filter(Boolean)
+      .join(' ') || undefined
   // … or simply stop, with neither a picture nor a word on why
   if (
     options.stream &&
@@ -439,6 +613,7 @@ export const callGenerateVertex: GenerateCaller = async ({ settings, references,
         ...(thinkingConfig ? { thinkingConfig } : {}),
         imageConfig,
       },
+      ...filtersConfig(settings),
     })
 
   // (4K: asked for as a stream, see vertexGenerate)

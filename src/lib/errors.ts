@@ -28,7 +28,7 @@ export function classifyResponse(parsed: ParsedResponse): AttemptOutcome {
   // words name no filter: then they are passed on as what they are
   const refusal =
     Boolean(parsed.detail) &&
-    (!parsed.finishReason || !NOT_A_REFUSAL.has(parsed.finishReason) || /people filter/.test(parsed.detail!))
+    (!parsed.finishReason || !NOT_A_REFUSAL.has(parsed.finishReason) || /(people|content) filter/.test(parsed.detail!))
   if (refusal) {
     return { kind: 'moderation', reason: `Generation blocked: ${parsed.finishReason ?? 'no picture'}${said(parsed)}` }
   }

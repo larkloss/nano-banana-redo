@@ -19,6 +19,7 @@ import { CloudSection } from '../cloud/CloudSection'
 import { useCloudStatus } from '../../lib/cloud'
 import { setGoogleAccess, type GoogleAccess } from '../../lib/googleAccess'
 import { VertexAccessSection } from './VertexAccessSection'
+import { VertexFiltersField } from './VertexFiltersField'
 
 interface Props {
   settings: Settings
@@ -453,11 +454,12 @@ export function RunSettingsPanel({
               <p className="mt-1 text-[10px] text-zinc-600">
                 Who may be drawn — said to Google with every Vertex AI request, edits in the studio and painted edits
                 included. “People” goes first: where it rules someone out, “Prominent people” does not bring them
-                back. Google’s other safety filters still apply, and refused pictures are retried as always.
+                back. Google’s other filters still apply (see below), and refused pictures are retried as always.
                 “Adults and children” may need Google to approve your project for it: if pictures with children
                 keep being refused, that is why.
               </p>
             </Field>
+            <VertexFiltersField settings={settings} onUpdate={onUpdate} disabled={disabled} />
           </>
         )}
 
