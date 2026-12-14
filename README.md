@@ -77,10 +77,10 @@ npm run dev
 Google's picture models can also be reached through **Vertex AI** in your own Google Cloud
 project instead of with a Gemini API key: choose **Vertex AI (Google Cloud)** under *API keys*
 in the settings panel. Requests then go straight from the browser to Vertex AI, signed in with
-your Google account, and two more settings appear under *Picture* that the Gemini API does not
-have: **People** (adults and children / adults only / let the model decide) and **Prominent
-people** (allowed / blocked). They are sent with every picture request — generations, studio
-edits and painted edits. OpenAI's and xAI's models, "find the object" and the video page are
+your Google account, and three more settings appear under *Picture*: **People** (adults and
+children / adults only / let the model decide), **Prominent people** (allowed / blocked) and
+**Content filters** (off / Google's default). They are sent with every picture request —
+generations, studio edits and painted edits. OpenAI's and xAI's models, "find the object" and the video page are
 not affected; they keep using their keys.
 
 One-time setup (the panel has the same steps, with the address to copy):
@@ -118,10 +118,25 @@ Good to know:
   "allowed" as well) and carries on.
 - "Adults and children" may need Google to approve the project for it; if pictures with
   children keep being refused, that is why.
+- **Content filters** are Google's `safetySettings`: hate, harassment, sexually explicit and
+  dangerous content, judged in the text and in the picture — eight filters. "Off" (the
+  default here) sends each as `OFF`; "Google's default" says nothing about them. Under the
+  setting the panel checks what the next request says — all three settings — against the
+  least restrictive there is, and shows what the last request Google took said, field by
+  field. A model that refuses `OFF` is asked again with `BLOCK_NONE`, then without the
+  picture categories, then without the setting; the tab remembers what the model took (for
+  the project ID in use), the panel and the studio's Vertex note say so in amber, and a
+  button asks with `OFF` again. Other models used from the tab (in the studio, say) are
+  listed with what their next request says. While a run or a studio edit is under way the
+  three settings — and opening a settings file — are locked: it keeps what it started with.
+  "Took" means Google did not turn the request away — a picture can still be refused: nobody
+  can turn off Google's filters for child safety, for personal data and for what its policy
+  forbids outright (sexually explicit pictures among it), or the model's own refusals. With
+  a Gemini API key none of this is sent.
 - With more than one request at a time, a studio edit and a run for a single picture are sent
   that many times at once — you get, and pay for, that many results.
-- Not yet tried against Google from the deployed site. If the sign-in window says the origin
-  is not allowed although the address is listed exactly, the first thing to relax is the
+- Signing in from the deployed site works. Should the sign-in window ever say the origin is
+  not allowed although the address is listed exactly, the first thing to relax is the
   Worker's `Referrer-Policy: same-origin` header (`worker/index.ts`), to
   `strict-origin-when-cross-origin`.
 - 4K pictures are asked for as a stream, as Google advises for large pictures; the picture is

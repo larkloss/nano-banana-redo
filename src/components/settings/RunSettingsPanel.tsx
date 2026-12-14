@@ -19,6 +19,7 @@ import { CloudSection } from '../cloud/CloudSection'
 import { useCloudStatus } from '../../lib/cloud'
 import { setGoogleAccess, type GoogleAccess } from '../../lib/googleAccess'
 import { VertexAccessSection } from './VertexAccessSection'
+import { VertexFiltersField } from './VertexFiltersField'
 
 interface Props {
   settings: Settings
@@ -107,7 +108,8 @@ export function RunSettingsPanel({
             onGrantPermission={() => void sync.grantPermission()}
             onDisconnect={() => void sync.disconnect()}
             onPull={() => void sync.pullNow()}
-            disabled={disabled}
+            // (a file opened or reloaded replaces the settings: not under a run, or an edit in the studio)
+            disabled={disabled || accessLocked}
           />
         </Section>
       )}
@@ -428,7 +430,7 @@ export function RunSettingsPanel({
                     key={choice.value}
                     active={settings.vertexPeople === choice.value}
                     onClick={() => onUpdate({ vertexPeople: choice.value })}
-                    disabled={disabled}
+                    disabled={disabled || accessLocked}
                     wide
                   >
                     {choice.label}
@@ -443,7 +445,7 @@ export function RunSettingsPanel({
                     key={choice.value}
                     active={settings.vertexProminent === choice.value}
                     onClick={() => onUpdate({ vertexProminent: choice.value })}
-                    disabled={disabled}
+                    disabled={disabled || accessLocked}
                     wide
                   >
                     {choice.label}
@@ -453,11 +455,18 @@ export function RunSettingsPanel({
               <p className="mt-1 text-[10px] text-zinc-600">
                 Who may be drawn — said to Google with every Vertex AI request, edits in the studio and painted edits
                 included. “People” goes first: where it rules someone out, “Prominent people” does not bring them
-                back. Google’s other safety filters still apply, and refused pictures are retried as always.
+                back. Google’s other filters still apply (see below), and refused pictures are retried as always.
                 “Adults and children” may need Google to approve your project for it: if pictures with children
                 keep being refused, that is why.
               </p>
             </Field>
+            {/* (an edit under way in the studio keeps the settings it started with, as a run does) */}
+            <VertexFiltersField
+              settings={settings}
+              onUpdate={onUpdate}
+              disabled={disabled || accessLocked}
+              underWay={disabled ? 'run' : accessLocked ? 'edit' : null}
+            />
           </>
         )}
 

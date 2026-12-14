@@ -33,6 +33,7 @@ export const DEFAULT_SETTINGS: Settings = {
   groundImageSearch: false,
   vertexPeople: 'all',
   vertexProminent: 'allow',
+  vertexFilters: 'off',
   xaiModelId: '',
   format: 'png',
   targetCount: 5,
@@ -62,6 +63,7 @@ export function normalizeSettings(raw: unknown): Settings {
   parsed.groundImageSearch = parsed.groundImageSearch === true
   if (!['all', 'adult', 'model'].includes(parsed.vertexPeople)) parsed.vertexPeople = 'all'
   if (parsed.vertexProminent !== 'block') parsed.vertexProminent = 'allow'
+  if (parsed.vertexFilters !== 'default') parsed.vertexFilters = 'off'
   if (typeof parsed.xaiModelId !== 'string') parsed.xaiModelId = ''
   if (parsed.format !== 'jpg') parsed.format = 'png'
   if (typeof parsed.systemInstruction !== 'string') parsed.systemInstruction = ''

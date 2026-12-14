@@ -14,7 +14,7 @@ import {
   type PaintPrepared,
   type PaintSend,
 } from './paintEdit'
-import { PNG_ANSWER, vertexGenerate } from './vertex'
+import { PNG_ANSWER, vertexGenerate, type SafetySetting } from './vertex'
 import PaintEditWorker from './paintEdit.worker?worker&inline'
 
 // What this page has learned about the model, for as long as it is open.
@@ -158,8 +158,9 @@ export interface PaintRequest {
   instruction: string
   thinkingLevel: ThinkingChoice
   // Set when the edit goes through Vertex AI: the people settings, as the
-  // imageConfig fields they are sent as (peopleConfig in vertex.ts)
-  vertex?: { people: Record<string, string> }
+  // imageConfig fields they are sent as (peopleConfig in vertex.ts), and the
+  // content filters (filtersConfig)
+  vertex?: { people: Record<string, string>; filters: { safetySettings?: SafetySetting[] } }
 }
 
 // The instruction as the model gets it
@@ -217,6 +218,7 @@ async function requestBody(send: PaintSend, request: PaintRequest, png: boolean)
         thinkingConfig: { thinkingLevel: request.thinkingLevel.toUpperCase() },
         imageConfig: { ...request.vertex.people, ...PNG_ANSWER },
       },
+      ...request.vertex.filters,
     })
   }
   return JSON.stringify({

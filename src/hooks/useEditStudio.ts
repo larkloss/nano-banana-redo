@@ -18,7 +18,7 @@ import type { PaintStroke } from '../lib/paint'
 import type { PaintEditInfo } from '../lib/paintEdit'
 import { createPaintEditor, makePaintCaller } from '../lib/paintEditClient'
 import { getGoogleAccess, holdGoogleAccess, routeFor } from '../lib/googleAccess'
-import { peopleConfig } from '../lib/vertex'
+import { filtersConfig, peopleConfig } from '../lib/vertex'
 
 // One picture's edit history. Version 0 is the picture the chain started
 // from; every successful edit adds a version, and any version can be the
@@ -314,7 +314,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
                     modelId: turn.modelId,
                     instruction: turn.prompt,
                     thinkingLevel: settings.thinkingLevel,
-                    ...(vertex ? { vertex: { people: peopleConfig(settings) } } : {}),
+                    ...(vertex ? { vertex: { people: peopleConfig(settings), filters: filtersConfig(settings) } } : {}),
                   },
                   isMockMode(),
                 ),
