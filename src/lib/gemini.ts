@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai'
-import { answerLimitMs, withinLimit } from './answerLimit'
+import { answerLimitMs, sentWithin, type Sent } from './answerLimit'
 import type { ParsedImagePart, ParsedResponse, Settings, ThinkingChoice } from '../types'
 import { getModel } from './models'
 import { captionedReferences, referenceName } from './mentions'
@@ -16,9 +16,10 @@ export interface GenerateParams {
   // still only waiting for something (the Google sign-in, see vertex.ts) has
   // no reason to go out then. Requests under way are not ended by it.
   enough?: AbortSignal
-  // Told each time a request goes out, with the limit on the wait for its
-  // answer (answerLimit.ts) — so that the page can show the wait
-  onSent?: (limitMs: number) => void
+  // Told when a request goes out (with the limit on the wait for its
+  // answer), and when it is over (answerLimit.ts) — so that the page can
+  // show the wait
+  onSent?: (sent: Sent) => void
 }
 
 export type GenerateCaller = (params: GenerateParams, signal: AbortSignal) => Promise<ParsedResponse>
@@ -105,11 +106,12 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
       : null
 
   // (a request that gets no answer is given up and sent again: answerLimit.ts)
-  const limitMs = answerLimitMs(model.supportsImageSize ? settings.imageSize : undefined)
+  // (the reference pictures are all but the whole of the request)
+  const bytes = references.reduce((sum, reference) => sum + reference.base64.length, 0)
+  const limitMs = answerLimitMs(model.supportsImageSize ? settings.imageSize : undefined, bytes)
   const doCall = (sys: string | null, callParts: Part[]) =>
-    withinLimit(signal, limitMs, (limited) => {
-      onSent?.(limitMs)
-      return ai.models.generateContent({
+    sentWithin(signal, limitMs, onSent, (limited) =>
+      ai.models.generateContent({
         model: settings.modelId,
         contents: [{ role: 'user', parts: callParts }],
         config: {
@@ -120,8 +122,8 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
           ...(tools ? { tools } : {}),
           abortSignal: limited,
         },
-      })
-    })
+      }),
+    )
 
   let response
   try {

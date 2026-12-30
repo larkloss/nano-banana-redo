@@ -14,7 +14,7 @@ import {
   type PaintPrepared,
   type PaintSend,
 } from './paintEdit'
-import { answerLimitMs, withinLimit } from './answerLimit'
+import { answerLimitMs, readText, sentWithin, type Sent } from './answerLimit'
 import { PNG_ANSWER, vertexGenerate, type SafetySetting } from './vertex'
 import PaintEditWorker from './paintEdit.worker?worker&inline'
 
@@ -253,15 +253,19 @@ function post(
   modelId: string,
   body: string,
   signal: AbortSignal,
-  onSent?: (limitMs: number) => void,
+  onSent?: (sent: Sent) => void,
 ): Promise<ParsedResponse> {
-  const limitMs = answerLimitMs()
-  return withinLimit(signal, limitMs, (limited) => {
-    onSent?.(limitMs)
-    return exchange(apiKey, modelId, body, limited)
-  })
+  return sentWithin(signal, answerLimitMs(undefined, body.length), onSent, (limited, alive) =>
+    exchange(apiKey, modelId, body, limited, alive),
+  )
 }
-async function exchange(apiKey: string, modelId: string, body: string, signal: AbortSignal): Promise<ParsedResponse> {
+async function exchange(
+  apiKey: string,
+  modelId: string,
+  body: string,
+  signal: AbortSignal,
+  alive: () => void,
+): Promise<ParsedResponse> {
   const response = await fetch(`${API}/${modelId}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
@@ -274,7 +278,7 @@ async function exchange(apiKey: string, modelId: string, body: string, signal: A
   }
   let answer: ApiResponse
   try {
-    answer = (await response.json()) as ApiResponse
+    answer = JSON.parse(await readText(response, alive)) as ApiResponse
   } catch (err) {
     if (signal.aborted) throw err
     return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }

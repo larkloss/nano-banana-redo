@@ -161,19 +161,28 @@ Good to know:
 | Response with no image (text refusal) | yes | retry immediately |
 | 429 rate limit | no | wait (honors server `retryDelay`, else exponential backoff), retry |
 | 5xx / network error | no | exponential backoff, retry (gives up after 6 consecutive) |
-| No answer within the limit (Google's models) | no | give the request up, back off, send it again (gives up after 6 consecutive) |
+| No answer within the limit (see below) | no | give the request up, back off, send it again (gives up after 3 in a row) |
 | 400/401/403/404 (bad key, no model access) | — | abort with a clear message |
 
 The **Stop** button aborts instantly, including mid-request and mid-backoff; collected
 images are kept.
 
-A request to one of Google's models that is on its way is shown as that — "waiting for the
-answer · 1:42" — so a long wait does not look like a page that hangs. A request has no end
-of its own in a browser, so each gets a limit: five minutes, eight for a 4K picture (Google
-asks for at least five there). One that runs into it is given up and sent again. The limit
-is generous on purpose: Google may still finish — and bill — a request the page gave up on.
-The wait for a Google sign-in is not part of it. `?answerLimit=<seconds>` in the address
-sets another limit, to try things out.
+A request that is on its way is shown as that — "waiting for the answer · 1:42", then
+"the answer is arriving" — so a long wait does not look like a page that hangs. A request
+has no end of its own in a browser, so each gets a limit, with every model:
+
+- Five minutes without an answer; eight for a 4K picture (Google asks for at least five
+  there). A large request — reference photos go out as they are — gets a minute more for
+  every 3 MB, because a browser does not say how much of a request has left.
+- It is a limit on silence. Where the page reads the answer itself (Vertex AI, painted
+  edits), every piece that arrives starts the wait afresh: an answer that is coming in
+  slowly is never thrown away.
+- A request that runs into the limit is given up and sent again, without costing a try.
+  After three in a row the run stops and says so: the limit is generous on purpose, because
+  Google may still finish — and bill — a request the page gave up on.
+- The wait for a Google sign-in is not part of it (the banner covers that). Google's sign-in
+  script itself gets twenty seconds to load before the banner says it has not.
+- `?answerLimit=<seconds>` in the address sets another limit, to try things out.
 
 ## How the region editor works
 

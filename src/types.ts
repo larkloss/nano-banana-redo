@@ -154,11 +154,14 @@ export interface LaneState {
   status: LaneStatus
   lastReason: string | null
   backoffUntil: number | null
+  // Since when the lane has been at its current try
+  since?: number | null
   // A request is on its way: since when, and when it is given up and sent
-  // again if no answer has come (see answerLimit.ts). Not known for every
-  // provider: left out, or null.
+  // again if no answer has come (see answerLimit.ts) — or its answer has
+  // begun to arrive (`arriving`). Null when nothing is on its way.
   sentAt?: number | null
   answerBy?: number | null
+  arriving?: boolean
 }
 
 export interface RunState {
@@ -277,7 +280,7 @@ export type AttemptOutcome =
   | { kind: 'success'; images: ParsedImagePart[] }
   | { kind: 'moderation'; reason: string }
   | { kind: 'empty'; reason: string }
-  | { kind: 'transient'; reason: string; retryDelayMs?: number }
+  | { kind: 'transient'; reason: string; retryDelayMs?: number; noAnswer?: boolean }
   | { kind: 'fatal'; message: string }
   | { kind: 'aborted' }
 
@@ -291,8 +294,13 @@ export type EngineEvent =
       status: LaneStatus
       reason?: string
       backoffUntil?: number
-      // (with 'running': a request went out just now, with this limit on the wait for its answer)
+      // With 'running': a try starts (`started`); a request went out just
+      // now, with this limit on the wait for its answer (`sentLimitMs`) —
+      // and its answer has begun to arrive (`arriving`). Neither: the
+      // request is over, nothing is on its way.
+      started?: boolean
       sentLimitMs?: number
+      arriving?: boolean
     }
 
 export interface RunSummary {

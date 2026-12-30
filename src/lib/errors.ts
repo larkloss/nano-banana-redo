@@ -57,7 +57,7 @@ export function isModerationMessage(message: string): boolean {
 export function classifyError(err: unknown): AttemptOutcome {
   if (isAbortError(err)) return { kind: 'aborted' }
   // No answer within the limit (answerLimit.ts): sent again, and no try
-  if (err instanceof NoAnswer) return { kind: 'transient', reason: err.message }
+  if (err instanceof NoAnswer) return { kind: 'transient', reason: err.message, noAnswer: true }
 
   const message = err instanceof Error ? err.message : String(err)
   const status = extractStatus(err, message)

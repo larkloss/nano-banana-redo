@@ -33,6 +33,8 @@ const HOLD_NOTICE_MS = 2500
 // A sign-in no click asked for that has not answered after this long is
 // taken for one that needs a click (its answer still counts if it comes)
 const QUIET_PATIENCE_MS = 20_000
+// How long Google's script may take to load
+const SCRIPT_PATIENCE_MS = 20_000
 // How long "Sign out" waits for Google to confirm before it is done anyway
 const REVOKE_PATIENCE_MS = 5000
 
@@ -169,24 +171,31 @@ function loadScript(): Promise<GoogleOauth2> {
   if (loaded) return Promise.resolve(loaded)
   return (script ??= new Promise<GoogleOauth2>((resolve, reject) => {
     const element = document.createElement('script')
-    const fail = () => {
+    const fail = (slow = false) => {
+      clearTimeout(patience)
       script = null
       element.remove()
       reject(
         new SignInProblem(
-          'Google’s sign-in script could not be loaded — check the connection, or a content blocker.',
+          slow
+            ? 'Google’s sign-in script has not loaded — check the connection, a VPN or a content blocker.'
+            : 'Google’s sign-in script could not be loaded — check the connection, or a content blocker.',
           false,
         ),
       )
     }
+    // (a load that neither ends nor fails would have every request wait for good)
+    const patience = setTimeout(() => fail(true), SCRIPT_PATIENCE_MS)
     element.src = SCRIPT_URL
     element.async = true
     element.onload = () => {
       const oauth2 = ready()
-      if (oauth2) resolve(oauth2)
-      else fail()
+      if (oauth2) {
+        clearTimeout(patience)
+        resolve(oauth2)
+      } else fail()
     }
-    element.onerror = fail
+    element.onerror = () => fail()
     document.head.append(element)
   }))
 }

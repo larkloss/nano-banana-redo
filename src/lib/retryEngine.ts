@@ -4,6 +4,10 @@ import { classifyError, classifyResponse } from './errors'
 
 // Consecutive transient failures (429/5xx/network) before a lane gives up.
 const MAX_CONSECUTIVE_TRANSIENT = 6
+// Requests in a row that got no answer at all (answerLimit.ts) before a lane
+// gives up. Fewer than for errors: each took minutes, and Google may have
+// made — and billed — every one of them.
+const MAX_CONSECUTIVE_NO_ANSWER = 3
 const BACKOFF_BASE_MS = 2000
 const BACKOFF_MAX_MS = 60000
 
@@ -42,14 +46,17 @@ export async function runGeneration(
 
   async function worker(lane: number, apiKey: string): Promise<LaneExit> {
     let consecutiveTransient = 0
+    let consecutiveNoAnswer = 0
     const callParams: GenerateParams = {
       apiKey,
       settings: params.settings,
       references: params.references,
       singleSourcePrompt: params.singleSourcePrompt,
       enough: enough.signal,
-      // (a request went out: the page shows since when, and until when it is waited for)
-      onSent: (limitMs) => onEvent({ type: 'lane', lane, status: 'running', sentLimitMs: limitMs }),
+      // (a request went out, its answer began to arrive, or it is over: the
+      // page shows what is waited for, since when and until when)
+      onSent: (sent) =>
+        onEvent({ type: 'lane', lane, status: 'running', sentLimitMs: sent?.limitMs, arriving: sent?.arriving }),
     }
 
     while (true) {
@@ -64,7 +71,7 @@ export async function runGeneration(
       }
 
       shared.attemptsStarted += 1
-      laneEvent(lane, 'running')
+      onEvent({ type: 'lane', lane, status: 'running', started: true })
 
       let outcome: AttemptOutcome
       try {
@@ -78,6 +85,7 @@ export async function runGeneration(
         case 'success': {
           shared.attemptsCompleted += 1
           consecutiveTransient = 0
+          consecutiveNoAnswer = 0
           for (const image of outcome.images) {
             shared.collected += 1
             onEvent({ type: 'image', image, attempt: shared.attemptsCompleted, lane })
@@ -95,6 +103,7 @@ export async function runGeneration(
         case 'empty': {
           shared.attemptsCompleted += 1
           consecutiveTransient = 0
+          consecutiveNoAnswer = 0
           onEvent({
             type: 'failure',
             reason: outcome.reason,
@@ -108,8 +117,13 @@ export async function runGeneration(
           // Refund the reservation — transient errors don't consume the cap
           shared.attemptsStarted -= 1
           consecutiveTransient += 1
-          if (consecutiveTransient > MAX_CONSECUTIVE_TRANSIENT) {
-            const gaveUp = `giving up after repeated errors (${outcome.reason})`
+          consecutiveNoAnswer = outcome.noAnswer ? consecutiveNoAnswer + 1 : 0
+          if (consecutiveNoAnswer >= MAX_CONSECUTIVE_NO_ANSWER || consecutiveTransient > MAX_CONSECUTIVE_TRANSIENT) {
+            const gaveUp =
+              consecutiveNoAnswer >= MAX_CONSECUTIVE_NO_ANSWER
+                ? `giving up: ${MAX_CONSECUTIVE_NO_ANSWER} requests in a row got no answer (${outcome.reason}). ` +
+                  'Check the connection, or a VPN or proxy in between. The requests may still have been made, and billed.'
+                : `giving up after repeated errors (${outcome.reason})`
             const message = prefix(lane) ? prefix(lane) + gaveUp : gaveUp[0].toUpperCase() + gaveUp.slice(1)
             fatalMessages.push(message)
             laneEvent(lane, 'dead', message)

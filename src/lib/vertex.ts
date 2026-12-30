@@ -9,7 +9,7 @@ import {
 } from './gemini'
 import { jsonText } from './errors'
 import { getModel } from './models'
-import { answerLimitMs, withinLimit } from './answerLimit'
+import { answerLimitMs, readText, sentWithin, type Sent } from './answerLimit'
 import { getGoogleAccess, onGoogleAccessChange } from './googleAccess'
 import { dropToken, getAccessToken } from './vertexAuth'
 
@@ -384,7 +384,7 @@ export async function vertexGenerate(
   modelId: string,
   body: string,
   signal: AbortSignal,
-  options: { stream?: boolean; enough?: AbortSignal; onSent?: (limitMs: number) => void } = {},
+  options: { stream?: boolean; enough?: AbortSignal; onSent?: (sent: Sent) => void } = {},
 ): Promise<ParsedResponse> {
   const model = getModel(modelId)
   const { projectId } = getGoogleAccess()
@@ -394,8 +394,9 @@ export async function vertexGenerate(
     options.stream ? 'streamGenerateContent?alt=sse' : 'generateContent'
   }`
   // One request, from the moment it goes out to the last byte of its answer
-  // — under a limit: one that gets no answer is given up and sent again
-  // (answerLimit.ts). The wait for a sign-in is not part of it.
+  // — under a limit: one that gets no answer, or whose answer stops
+  // arriving, is given up and sent again (answerLimit.ts). The wait for a
+  // sign-in is not part of it.
   interface Raw {
     ok: boolean
     status: number
@@ -403,19 +404,23 @@ export async function vertexGenerate(
     // (the answer broke off in a way that is neither Stop nor a lost connection)
     unread?: boolean
   }
-  const limitMs = answerLimitMs(options.stream ? '4K' : undefined)
   const post = (token: string, payload: string): Promise<Raw> =>
-    withinLimit(signal, limitMs, async (limited) => {
-      options.onSent?.(limitMs)
+    sentWithin(signal, answerLimitMs(options.stream ? '4K' : undefined, payload.length), options.onSent, async (limited, alive) => {
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: payload,
         signal: limited,
       })
-      if (!response.ok) return { ok: false, status: response.status, text: await response.text().catch(() => '') }
+      if (!response.ok) {
+        const text = await readText(response, alive).catch((err: unknown) => {
+          if (limited.aborted) throw err
+          return ''
+        })
+        return { ok: false, status: response.status, text }
+      }
       try {
-        return { ok: true, status: response.status, text: await response.text() }
+        return { ok: true, status: response.status, text: await readText(response, alive) }
       } catch (err) {
         // (given up, stopped, or the connection lost half-way: for the retry engine)
         if (limited.aborted || err instanceof TypeError) throw err

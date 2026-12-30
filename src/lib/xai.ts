@@ -1,4 +1,5 @@
 import type { ParsedImagePart, ParsedResponse, Settings } from '../types'
+import { answerLimitMs, sentWithin, type Sent } from './answerLimit'
 import type { GenerateCaller } from './gemini'
 import { base64ToBlob } from './imageUtils'
 import { isModerationMessage } from './errors'
@@ -63,7 +64,10 @@ function extractModelIds(json: unknown): string[] {
     .filter((id): id is string => typeof id === 'string' && id.length > 0)
 }
 
-export const callGenerateXai: GenerateCaller = async ({ apiKey, settings, references, singleSourcePrompt }, signal) => {
+export const callGenerateXai: GenerateCaller = async (
+  { apiKey, settings, references, singleSourcePrompt, onSent },
+  signal,
+) => {
   const modelId = effectiveXaiModelId(settings)
   const base = {
     model: modelId,
@@ -85,14 +89,14 @@ export const callGenerateXai: GenerateCaller = async ({ apiKey, settings, refere
   })
 
   if (sources.length === 0) {
-    return post(GENERATE_ENDPOINT, { ...base, n: 1, aspect_ratio: settings.aspectRatio }, apiKey, signal)
+    return post(GENERATE_ENDPOINT, { ...base, n: 1, aspect_ratio: settings.aspectRatio }, apiKey, signal, onSent)
   }
 
   const singleBody = { ...base, ...ratioOverride, image: part(sources[0]) }
-  if (sources.length === 1) return post(EDIT_ENDPOINT, singleBody, apiKey, signal)
+  if (sources.length === 1) return post(EDIT_ENDPOINT, singleBody, apiKey, signal, onSent)
 
   try {
-    return await post(EDIT_ENDPOINT, { ...base, ...ratioOverride, images: sources.map(part) }, apiKey, signal)
+    return await post(EDIT_ENDPOINT, { ...base, ...ratioOverride, images: sources.map(part) }, apiKey, signal, onSent)
   } catch (err) {
     // Multi-source editing is documented separately from the single-image
     // form; if this shape is rejected, still produce an image from the first
@@ -103,22 +107,31 @@ export const callGenerateXai: GenerateCaller = async ({ apiKey, settings, refere
     // (an arrow guide) is swapped for one that stands on its own
     const alone =
       singleSourcePrompt ?? (settings.imagesExplained ? settings.prompt : withNumberedReferences(settings.prompt, 1))
-    return post(EDIT_ENDPOINT, { ...singleBody, prompt: alone }, apiKey, signal)
+    return post(EDIT_ENDPOINT, { ...singleBody, prompt: alone }, apiKey, signal, onSent)
   }
 }
 
-async function post(
+// (under the limit every request has: one that gets no answer is given up
+// and sent again — answerLimit.ts)
+function post(
   endpoint: string,
   body: Record<string, unknown>,
   apiKey: string,
   signal: AbortSignal,
+  onSent?: (sent: Sent) => void,
 ): Promise<ParsedResponse> {
+  const payload = JSON.stringify(body)
+  return sentWithin(signal, answerLimitMs(undefined, payload.length), onSent, (limited) =>
+    exchange(endpoint, payload, apiKey, limited),
+  )
+}
+async function exchange(endpoint: string, payload: string, apiKey: string, signal: AbortSignal): Promise<ParsedResponse> {
   let response: Response
   try {
     response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify(body),
+      body: payload,
       signal,
     })
   } catch (err) {
