@@ -1569,7 +1569,10 @@ const image = (call) => config(call).imageConfig || {}
     check('a sign-in script that never finishes loading is not waited for for good: after twenty seconds the banner says so, and what to check', /has not loaded — check the connection, a VPN or a content blocker/.test(text) && !/Waiting for Google’s sign-in window/.test(text) && net.vertex.length === 0, text)
     await banner(p).locator('button').click()
     await sleep(1000)
-    check('… and its button loads the script afresh', net.gisLoads > loads, `${net.gisLoads} loads`)
+    // (the browser holds a second load of the same address back while the first is pending, so the
+    // count of loads says nothing here: what shows is that the sign-in is being tried again)
+    const again = await stateOf(p)
+    check('… and its button tries afresh', again.status === 'signing-in' && loads >= 1, again.text)
     const ended = await p.evaluate(() => window.__ended)
     await stopButton(p).click()
     await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 })
