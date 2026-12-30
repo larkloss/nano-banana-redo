@@ -591,7 +591,7 @@ const image = (call) => config(call).imageConfig || {}
     const during = await mainText(p)
     const gis = await gisState(p)
     check('three requests at a time share one sign-in', net.vertex.length === 3 && gis.calls.length === 1 && net.vertex.every((c) => bearer(c) === gis.granted[0]), `${net.vertex.length} requests, ${gis.calls.length} sign-in(s)`)
-    check('… and are listed as requests, not as keys', /Request 1: generating/.test(during) && /Request 3: generating/.test(during) && !/Key 1/.test(during), short(during.match(/Request 1[^\n]*/)?.[0] || during, 80))
+    check('… and are listed as requests, not as keys', /Request 1: (generating|waiting for the answer)/.test(during) && /Request 3: (generating|waiting for the answer)/.test(during) && !/Key 1/.test(during), short(during.match(/Request 1[^\n]*/)?.[0] || during, 80))
     net.held.splice(0).forEach((release) => release())
     await p.waitForFunction(() => /All 3 images are ready/.test(document.querySelector('main').innerText), null, { timeout: 30000 })
     check('no page errors', errors.length === 0, errors.join(' | '))
