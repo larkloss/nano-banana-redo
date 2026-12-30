@@ -85,7 +85,7 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
   // With several requests at a time, none of them on its way and one or more
   // waiting to be sent again: the main line says so too (the first to go)
   const allBackingOff =
-    runState.lanes.length > 1 && onTheirWay.length === 0
+    runState.lanes.length > 1 && onTheirWay.length === 0 && runState.collected < runState.target
       ? (runState.lanes
           .filter((lane) => lane.status === 'backoff')
           .sort((a, b) => (a.backoffUntil ?? 0) - (b.backoffUntil ?? 0))[0] ?? null)
@@ -115,7 +115,7 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
           </>
         )}
         {singleLaneBackoff?.status === 'running' && !singleLaneBackoff.sentAt && (
-          <Working lane={singleLaneBackoff} quiet />
+          <Working lane={singleLaneBackoff} quiet vertex={runState.laneNoun === 'Request'} />
         )}
         {allBackingOff && (
           <>
@@ -188,7 +188,7 @@ function LaneChip({ index, lane, noun }: { index: number; lane: LaneState; noun:
   return (
     <span className={`rounded-full border px-2.5 py-1 text-[10px] ${style}`} title={lane.lastReason ?? undefined}>
       {noun} {index + 1}:{' '}
-      {lane.status === 'running' && (lane.sentAt ? <AnswerWait lane={lane} /> : <Working lane={lane} />)}
+      {lane.status === 'running' && (lane.sentAt ? <AnswerWait lane={lane} /> : <Working lane={lane} vertex={noun === 'Request'} />)}
       {lane.status === 'idle' && 'waiting'}
       {lane.status === 'done' && 'finished'}
       {lane.status === 'backoff' && <BackoffText lane={lane} />}
@@ -244,7 +244,8 @@ export function AnswerWait({ lane, others = 0 }: { lane: LaneState; others?: num
 // for a Google sign-in, say — the banner says so) or after its answer
 // `quiet`: says nothing for the first seconds (the main line, where a try
 // that is just starting is no news)
-function Working({ lane, quiet = false }: { lane: LaneState; quiet?: boolean }) {
+// `vertex`: the run goes through Vertex AI — only such a run waits for a Google sign-in
+function Working({ lane, quiet = false, vertex = false }: { lane: LaneState; quiet?: boolean; vertex?: boolean }) {
   const seconds = useElapsed(lane.since ?? null)
   const signIn = useSignIn()
   const long = seconds !== null && seconds >= 5
@@ -252,7 +253,7 @@ function Working({ lane, quiet = false }: { lane: LaneState; quiet?: boolean }) 
   return (
     <span data-working>
       {quiet && <span className="mx-2 text-zinc-700">·</span>}
-      {signIn.waiting ? 'waiting for the Google sign-in' : 'working…'}
+      {vertex && signIn.waiting ? 'waiting for the Google sign-in' : 'working…'}
       {long ? ` ${clock(seconds)}` : ''}
     </span>
   )

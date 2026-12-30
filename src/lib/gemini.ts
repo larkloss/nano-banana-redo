@@ -108,7 +108,9 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
   // (a request that gets no answer is given up and sent again: answerLimit.ts)
   // (the reference pictures are all but the whole of the request)
   const bytes = references.reduce((sum, reference) => sum + reference.base64.length, 0)
-  const limitMs = answerLimitMs(model.supportsImageSize ? settings.imageSize : undefined, bytes)
+  // (Google's library reads the answer by itself: the page cannot watch it
+  // come in, so here the limit is on the whole exchange, download included)
+  const limitMs = answerLimitMs(model.supportsImageSize && settings.imageSize === '4K' ? 'large' : 'picture', bytes, true)
   const doCall = (sys: string | null, callParts: Part[]) =>
     sentWithin(signal, limitMs, onSent, (limited) =>
       ai.models.generateContent({

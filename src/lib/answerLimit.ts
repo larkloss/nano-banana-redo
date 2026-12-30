@@ -26,9 +26,20 @@ function asked(): number | null {
   return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null
 }
 
-// `bytes`: the size of the request (as near as the caller knows it)
-export function answerLimitMs(imageSize?: string, bytes = 0): number {
-  const base = asked() ?? (imageSize === '4K' ? 8 * MINUTE : 5 * MINUTE)
+// What is asked for: a picture, a large one (4K, or a maker's slowest
+// settings), or a video — which is made before the request is answered at all
+export type Asked = 'picture' | 'large' | 'video'
+const BASE: Record<Asked, number> = { picture: 5 * MINUTE, large: 8 * MINUTE, video: 15 * MINUTE }
+
+// Where the page cannot watch the answer come in (Google's library reads it
+// by itself), the limit has to cover the download too: the same slow line
+// needs two minutes for a picture and nine for a 4K one (some 27 MB as text).
+const UNSEEN_DOWNLOAD: Record<Asked, number> = { picture: 2 * MINUTE, large: 9 * MINUTE, video: 0 }
+
+// `bytes`: the size of the request (as near as the caller knows it).
+// `unseen`: the answer cannot be watched arriving.
+export function answerLimitMs(what: Asked = 'picture', bytes = 0, unseen = false): number {
+  const base = asked() ?? BASE[what] + (unseen ? UNSEEN_DOWNLOAD[what] : 0)
   return base + Math.floor(bytes / UPLOAD_BYTES_A_MINUTE) * MINUTE
 }
 
@@ -44,7 +55,7 @@ export class NoAnswer extends Error {
   readonly started: boolean
   constructor(limitMs: number, started = false) {
     super(
-      started ? `The answer stopped arriving (nothing for ${limitWords(limitMs)})` : `No answer in ${limitWords(limitMs)}`,
+      started ? `The answer stopped arriving — nothing for ${limitWords(limitMs)}` : `No answer in ${limitWords(limitMs)}`,
     )
     this.name = 'NoAnswer'
     this.limitMs = limitMs
@@ -120,6 +131,8 @@ export function sentWithin<T>(
 
 // The text of an answer, read piece by piece — each one is a sign of life
 export async function readText(response: Response, alive: () => void): Promise<string> {
+  // (the answer has begun: its status and headers are here)
+  alive()
   if (!response.body) return response.text()
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
@@ -131,4 +144,19 @@ export async function readText(response: Response, alive: () => void): Promise<s
     text += decoder.decode(value, { stream: true })
   }
   return text + decoder.decode()
+}
+
+// … and its bytes, likewise
+export async function readBlob(response: Response, alive: () => void): Promise<Blob> {
+  alive()
+  if (!response.body) return response.blob()
+  const reader = response.body.getReader()
+  const pieces: BlobPart[] = []
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    alive()
+    pieces.push(value)
+  }
+  return new Blob(pieces, { type: response.headers.get('content-type') ?? '' })
 }

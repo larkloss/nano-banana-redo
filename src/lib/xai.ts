@@ -1,5 +1,5 @@
 import type { ParsedImagePart, ParsedResponse, Settings } from '../types'
-import { answerLimitMs, sentWithin, type Sent } from './answerLimit'
+import { answerLimitMs, readBlob, readText, sentWithin, type Sent } from './answerLimit'
 import type { GenerateCaller } from './gemini'
 import { base64ToBlob } from './imageUtils'
 import { isModerationMessage } from './errors'
@@ -121,11 +121,18 @@ function post(
   onSent?: (sent: Sent) => void,
 ): Promise<ParsedResponse> {
   const payload = JSON.stringify(body)
-  return sentWithin(signal, answerLimitMs(undefined, payload.length), onSent, (limited) =>
-    exchange(endpoint, payload, apiKey, limited),
+  const what = body.resolution === '2k' ? 'large' : 'picture'
+  return sentWithin(signal, answerLimitMs(what, payload.length), onSent, (limited, alive) =>
+    exchange(endpoint, payload, apiKey, limited, alive),
   )
 }
-async function exchange(endpoint: string, payload: string, apiKey: string, signal: AbortSignal): Promise<ParsedResponse> {
+async function exchange(
+  endpoint: string,
+  payload: string,
+  apiKey: string,
+  signal: AbortSignal,
+  alive: () => void,
+): Promise<ParsedResponse> {
   let response: Response
   try {
     response = await fetch(endpoint, {
@@ -153,11 +160,12 @@ async function exchange(endpoint: string, payload: string, apiKey: string, signa
     })
   }
 
-  const json = (await response.json()) as XaiImageResponse
+  // (read piece by piece: an answer that is coming in is not given up)
+  const json = JSON.parse(await readText(response, alive)) as XaiImageResponse
   const entries = Array.isArray(json.data) ? json.data : []
   const images: ParsedImagePart[] = []
   for (const entry of entries) {
-    const parsed = await toImagePart(entry, signal)
+    const parsed = await toImagePart(entry, signal, alive)
     if (parsed) images.push(parsed)
   }
 
@@ -199,7 +207,7 @@ async function normalizeSource(ref: ParsedImagePart): Promise<ParsedImagePart> {
   return { base64: await blobToBase64(blob), mimeType: 'image/png' }
 }
 
-async function toImagePart(entry: XaiImageEntry, signal: AbortSignal): Promise<ParsedImagePart | null> {
+async function toImagePart(entry: XaiImageEntry, signal: AbortSignal, alive: () => void): Promise<ParsedImagePart | null> {
   if (typeof entry.b64_json === 'string' && entry.b64_json) {
     // Docs return raw base64, but tolerate a data: URI wrapper
     const match = entry.b64_json.match(/^data:([^;]+);base64,(.*)$/)
@@ -210,7 +218,7 @@ async function toImagePart(entry: XaiImageEntry, signal: AbortSignal): Promise<P
   if (typeof entry.url === 'string' && entry.url) {
     const res = await fetch(entry.url, { signal })
     if (!res.ok) return null
-    const blob = await res.blob()
+    const blob = await readBlob(res, alive)
     return { base64: await blobToBase64(blob), mimeType: blob.type || 'image/jpeg' }
   }
   return null

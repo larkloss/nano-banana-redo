@@ -255,7 +255,7 @@ function post(
   signal: AbortSignal,
   onSent?: (sent: Sent) => void,
 ): Promise<ParsedResponse> {
-  return sentWithin(signal, answerLimitMs(undefined, body.length), onSent, (limited, alive) =>
+  return sentWithin(signal, answerLimitMs('picture', body.length), onSent, (limited, alive) =>
     exchange(apiKey, modelId, body, limited, alive),
   )
 }

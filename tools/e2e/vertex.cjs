@@ -1514,7 +1514,7 @@ const image = (call) => config(call).imageConfig || {}
     const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=2' })
     net.script.push({ hold: true }, { hold: true }, { hold: true }, { hold: true })
     const bar = await run(p)
-    check('three requests in a row without an answer: the run gives up and says what to look at — there is no fourth', /3 requests in a row got no answer \(No answer in 2 s\)/.test(bar) && /Check the connection/.test(bar) && /billed/.test(bar) && /0 tries/.test(bar) && net.vertex.length === 3, short(bar, 260))
+    check('three requests in a row without an answer: the run gives up and says what to look at — there is no fourth', /3 requests in a row ended without an answer — the last: No answer in 2 s\. Check the connection/.test(bar) && /billed/.test(bar) && /0 tries/.test(bar) && net.vertex.length === 3, short(bar, 260))
     check('no page errors', errors.length === 0, errors.join(' | '))
     net.held.splice(0).forEach((release) => release())
     await close(p, context)
@@ -1559,30 +1559,25 @@ const image = (call) => config(call).imageConfig || {}
     await close(p, context)
   }
   {
-    // Google's sign-in script never arrives
-    const { p, net, errors, context } = await open(browser, helper, pictures, { scriptDelay: Infinity })
+    // Google's sign-in script takes long to arrive
+    const { p, net, errors, context } = await open(browser, helper, pictures, { scriptDelay: 24000 })
+    const before = await p.evaluate(() => window.__ended)
     await generateButton(p).click()
     await banner(p).waitFor()
-    await p.waitForFunction(() => /sign-in script has not loaded/.test(document.querySelector('[data-vertex-banner]')?.innerText ?? ''), null, { timeout: 45000 })
-    const text = short(await banner(p).innerText(), 200)
-    const loads = net.gisLoads
-    check('a sign-in script that never finishes loading is not waited for for good: after twenty seconds the banner says so, and what to check', /has not loaded — check the connection, a VPN or a content blocker/.test(text) && !/Waiting for Google’s sign-in window/.test(text) && net.vertex.length === 0, text)
-    await banner(p).locator('button').click()
-    await sleep(1000)
-    // (the browser holds a second load of the same address back while the first is pending, so the
-    // count of loads says nothing here: what shows is that the sign-in is being tried again)
-    const again = await stateOf(p)
-    check('… and its button tries afresh', again.status === 'signing-in' && loads >= 1, again.text)
-    const ended = await p.evaluate(() => window.__ended)
-    await stopButton(p).click()
-    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 })
+    const early = short(await banner(p).innerText(), 120)
+    await p.waitForFunction(() => /sign-in script has not loaded yet/.test(document.querySelector('[data-vertex-banner]')?.innerText ?? ''), null, { timeout: 45000 })
+    const text = short(await banner(p).innerText(), 240)
+    const panel = await stateOf(p)
+    check('a sign-in script that takes long to load: after twenty seconds the banner says that it is the script that is waited for, and what to check — with no button that could do nothing', /has not loaded yet\. The run is paused until it has, and carries on by itself then — check the connection, a VPN or a content blocker/.test(text) && !/sign-in window/.test(text) && !(await banner(p).locator('button').isVisible()) && /script has not loaded yet/.test(panel.text) && net.vertex.length === 0, `${early} → ${text}`)
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    check('… and once it has loaded the run carries on by itself, as it always did', /All 1 image are ready/.test(await barText(p)) && net.vertex.length === 1 && (await banner(p).count()) === 0 && net.gisLoads === 1, short(await barText(p), 100))
     check('no page errors', errors.length === 0, errors.join(' | '))
     await close(p, context)
   }
   {
     // The limits as they are without the address setting them
-    const limitOf = async (settings) => {
-      const { p, net, context } = await open(browser, helper, pictures, { settings })
+    const limitOf = async (settings, more = {}) => {
+      const { p, net, context } = await open(browser, helper, pictures, { settings, ...more })
       net.script.push({ hold: true })
       const before = await p.evaluate(() => window.__ended)
       await generateButton(p).click()
@@ -1597,6 +1592,10 @@ const image = (call) => config(call).imageConfig || {}
     const usual = await limitOf({})
     const large = await limitOf({ imageSize: '4K' })
     check('the limit is five minutes — eight for a 4K picture, for which Google asks for at least five', /after 5:00, it is sent again/.test(usual) && /after 8:00, it is sent again/.test(large), `${usual} · ${large}`)
+    const key = { access: null, keys: { 'nbr.apiKey': 'AIza-made-up-key' } }
+    const usualKey = await limitOf({}, key)
+    const largeKey = await limitOf({ imageSize: '4K' }, key)
+    check('with a Gemini API key, where the page cannot watch the answer come in, the limit leaves room for its download: seven minutes, seventeen for 4K', /after 7:00, it is sent again/.test(usualKey) && /after 17:00, it is sent again/.test(largeKey), `${usualKey} · ${largeKey}`)
   }
 
   // ---- 6. What is offered, and what is missing ------------------------------------------------

@@ -167,22 +167,31 @@ Good to know:
 The **Stop** button aborts instantly, including mid-request and mid-backoff; collected
 images are kept.
 
-A request that is on its way is shown as that — "waiting for the answer · 1:42", then
-"the answer is arriving" — so a long wait does not look like a page that hangs. A request
-has no end of its own in a browser, so each gets a limit, with every model:
+A request that is on its way is shown as that — "waiting for the answer · 1:42", and with
+Vertex AI, painted edits, Grok and GPT Image "the answer is arriving" once it comes in — so a
+long wait does not look like a page that hangs. A request has no end of its own in a browser,
+so on the generator and in the editor each one gets a limit:
 
-- Five minutes without an answer; eight for a 4K picture (Google asks for at least five
-  there). A large request — reference photos go out as they are — gets a minute more for
-  every 3 MB, because a browser does not say how much of a request has left.
-- It is a limit on silence. Where the page reads the answer itself (Vertex AI, painted
-  edits), every piece that arrives starts the wait afresh: an answer that is coming in
-  slowly is never thrown away.
-- A request that runs into the limit is given up and sent again, without costing a try.
-  After three in a row the run stops and says so: the limit is generous on purpose, because
-  Google may still finish — and bill — a request the page gave up on.
-- The wait for a Google sign-in is not part of it (the banner covers that). Google's sign-in
-  script itself gets twenty seconds to load before the banner says it has not.
+- Five minutes without an answer for a picture; eight for a 4K picture (Google asks for at
+  least five there), for GPT Image and for Grok at 2k; fifteen for an Omni video, which is
+  made before the request is answered at all.
+- A large request — reference photos go out as they are — gets a minute more for every 3 MB,
+  because a browser does not say how much of a request has left.
+- It is a limit on silence wherever the page reads the answer itself (Vertex AI, painted
+  edits, Grok, GPT Image, the download of an Omni video): every piece that arrives starts the
+  wait afresh, so an answer that is coming in slowly is never thrown away. With a Gemini API
+  key Google's library reads the answer, and the page cannot watch it: there the limit covers
+  the whole exchange, and is longer for it — seven minutes, seventeen for 4K.
+- A request that runs into the limit is given up and sent again, without costing a try. After
+  three in a row that key (or Vertex AI request lane) stops and says so; the limit is generous
+  on purpose, because a request the page gave up on may still be finished — and billed.
+- A look at how far an Omni video is, or its download, is asked for again by itself rather
+  than having the video made anew.
+- The wait for a Google sign-in is not part of it (the banner covers that — also when it is
+  Google's sign-in script that has not loaded yet).
 - `?answerLimit=<seconds>` in the address sets another limit, to try things out.
+
+The separate video page (Veo) does not have these limits yet.
 
 ## How the region editor works
 

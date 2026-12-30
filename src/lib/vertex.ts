@@ -405,13 +405,18 @@ export async function vertexGenerate(
     unread?: boolean
   }
   const post = (token: string, payload: string): Promise<Raw> =>
-    sentWithin(signal, answerLimitMs(options.stream ? '4K' : undefined, payload.length), options.onSent, async (limited, alive) => {
+    sentWithin(signal, answerLimitMs(options.stream ? 'large' : 'picture', payload.length), options.onSent, async (limited, alive) => {
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: payload,
         signal: limited,
       })
+      // (turned away as not signed in: the sign-in is renewed at once, whatever the answer goes on to say)
+      if (response.status === 401) {
+        void response.body?.cancel().catch(() => undefined)
+        return { ok: false, status: 401, text: '' }
+      }
       if (!response.ok) {
         const text = await readText(response, alive).catch((err: unknown) => {
           if (limited.aborted) throw err

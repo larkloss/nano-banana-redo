@@ -33,7 +33,7 @@ const HOLD_NOTICE_MS = 2500
 // A sign-in no click asked for that has not answered after this long is
 // taken for one that needs a click (its answer still counts if it comes)
 const QUIET_PATIENCE_MS = 20_000
-// How long Google's script may take to load
+// How long a sign-in waits for Google's script before the page says that it is the script it waits for
 const SCRIPT_PATIENCE_MS = 20_000
 // How long "Sign out" waits for Google to confirm before it is done anyway
 const REVOKE_PATIENCE_MS = 5000
@@ -71,6 +71,8 @@ export interface SignInState {
   waiting: boolean
   // This tab has been signed in before (a sign-in is then needed "again")
   before: boolean
+  // Signing in, and it is Google's script that is waited for: it has not loaded yet
+  scriptSlow?: boolean
 }
 
 let state: SignInState = { status: 'signed-out', expiresAt: null, message: null, waiting: false, before: false }
@@ -171,31 +173,24 @@ function loadScript(): Promise<GoogleOauth2> {
   if (loaded) return Promise.resolve(loaded)
   return (script ??= new Promise<GoogleOauth2>((resolve, reject) => {
     const element = document.createElement('script')
-    const fail = (slow = false) => {
-      clearTimeout(patience)
+    const fail = () => {
       script = null
       element.remove()
       reject(
         new SignInProblem(
-          slow
-            ? 'Google’s sign-in script has not loaded — check the connection, a VPN or a content blocker.'
-            : 'Google’s sign-in script could not be loaded — check the connection, or a content blocker.',
+          'Google’s sign-in script could not be loaded — check the connection, or a content blocker.',
           false,
         ),
       )
     }
-    // (a load that neither ends nor fails would have every request wait for good)
-    const patience = setTimeout(() => fail(true), SCRIPT_PATIENCE_MS)
     element.src = SCRIPT_URL
     element.async = true
     element.onload = () => {
       const oauth2 = ready()
-      if (oauth2) {
-        clearTimeout(patience)
-        resolve(oauth2)
-      } else fail()
+      if (oauth2) resolve(oauth2)
+      else fail()
     }
-    element.onerror = () => fail()
+    element.onerror = fail
     document.head.append(element)
   }))
 }
@@ -380,9 +375,20 @@ async function signInOnce(fromClick: boolean): Promise<string> {
     const { clientId, email } = getGoogleAccess()
     if (!canSignIn()) throw new SignInProblem('Google’s sign-in only works on the hosted site.', false)
     if (!clientId) throw new SignInProblem('The OAuth client ID is missing — fill it in first.', false)
-    setState({ status: 'signing-in', message: null })
+    setState({ status: 'signing-in', message: null, scriptSlow: false })
     const number = ++signInNumber
-    const oauth2 = await loadScript()
+    // (a script that takes long is still waited for — it may yet come, and
+    // the sign-in then goes on by itself — but the page says what it waits for)
+    const slow = window.setTimeout(() => {
+      if (number === signInNumber && state.status === 'signing-in') setState({ scriptSlow: true })
+    }, SCRIPT_PATIENCE_MS)
+    let oauth2: GoogleOauth2
+    try {
+      oauth2 = await loadScript()
+    } finally {
+      window.clearTimeout(slow)
+      if (state.scriptSlow) setState({ scriptSlow: false })
+    }
     // (this one, or — it and a later one both given up — an earlier one)
     if (number <= givenUpNumber) throw new SignInProblem('Stopped.', true, true)
     return await ask(oauth2, clientId, email, fromClick)

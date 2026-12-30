@@ -11,7 +11,7 @@ const source = fs.readFileSync(path.join(ROOT, 'src/lib/answerLimit.ts'), 'utf8'
 const code = ts.transpileModule(source, { compilerOptions: { module: 'commonjs', target: 'es2022' } }).outputText
 const mod = { exports: {} }
 new Function('exports', 'module', code)(mod.exports, mod)
-const { withinLimit, sentWithin, readText, answerLimitMs, limitWords, NoAnswer } = mod.exports
+const { withinLimit, sentWithin, readText, readBlob, answerLimitMs, limitWords, NoAnswer } = mod.exports
 
 let passed = 0
 let failed = 0
@@ -78,6 +78,9 @@ const trickle = (pieces, every, stall = false) => (signal) =>
   r = await outcome(withinLimit(never, 300, async (signal, alive) => readText(trickle(3, 100, true)(signal), alive)))
   check('… and one that stops arriving is given up after the limit of silence, and said to have stopped', r.error instanceof NoAnswer && r.error.started && /stopped arriving/.test(r.error.message) && Date.now() - started < 1500, said(r))
 
+  r = await outcome(withinLimit(never, 300, async (signal, alive) => (await readBlob(trickle(6, 120)(signal), alive)).text()))
+  check('… bytes (a video, a picture behind an address) are read the same way', r.value === 'piece 1;piece 2;piece 3;piece 4;piece 5;piece 6;', said(r).slice(0, 60))
+
   // What the page is told
   const told = []
   r = await outcome(sentWithin(never, 300, (sent) => told.push(sent), async (signal, alive) => readText(trickle(3, 50)(signal), alive)))
@@ -88,8 +91,9 @@ const trickle = (pieces, every, stall = false) => (signal) =>
 
   // The limits themselves
   const MIN = 60_000
-  check('five minutes; eight for a 4K picture', answerLimitMs() === 5 * MIN && answerLimitMs('2K') === 5 * MIN && answerLimitMs('4K') === 8 * MIN)
-  check('a large request gets a minute more for every 3 MB of it — a small one nothing', answerLimitMs(undefined, 2_900_000) === 5 * MIN && answerLimitMs(undefined, 3_000_000) === 6 * MIN && answerLimitMs('4K', 40_000_000) === 21 * MIN, `${answerLimitMs(undefined, 40_000_000) / MIN} min for 40 MB`)
+  check('five minutes for a picture; eight for a large one; fifteen for a video, which is made before the request is answered', answerLimitMs() === 5 * MIN && answerLimitMs('picture') === 5 * MIN && answerLimitMs('large') === 8 * MIN && answerLimitMs('video') === 15 * MIN)
+  check('where the answer cannot be watched arriving, the limit covers its download too: seven minutes, seventeen for a large picture', answerLimitMs('picture', 0, true) === 7 * MIN && answerLimitMs('large', 0, true) === 17 * MIN)
+  check('a large request gets a minute more for every 3 MB of it — a small one nothing', answerLimitMs('picture', 2_900_000) === 5 * MIN && answerLimitMs('picture', 3_000_000) === 6 * MIN && answerLimitMs('large', 40_000_000) === 21 * MIN, `${answerLimitMs('picture', 40_000_000) / MIN} min for 40 MB`)
   check('said in whole minutes, or in seconds', limitWords(5 * MIN) === '5 min' && limitWords(3000) === '3 s' && limitWords(90_000) === '90 s')
 
   console.log(`\n${passed} passed, ${failed} failed`)

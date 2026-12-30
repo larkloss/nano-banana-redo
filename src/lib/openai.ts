@@ -1,5 +1,5 @@
 import type { OpenaiQuality, OpenaiSizeTier, ParsedImagePart, ParsedResponse, Settings } from '../types'
-import { answerLimitMs, sentWithin } from './answerLimit'
+import { answerLimitMs, readText, sentWithin } from './answerLimit'
 import type { GenerateCaller } from './gemini'
 import { base64ToBlob } from './imageUtils'
 import { withNumberedReferences } from './mentions'
@@ -111,7 +111,8 @@ export const callGenerateOpenai: GenerateCaller = async ({ apiKey, settings, ref
   // Under the limit every request has: one that gets no answer is given up
   // and sent again (answerLimit.ts)
   const bytes = references.reduce((sum, reference) => sum + reference.base64.length, 0)
-  const json = await sentWithin(outer, answerLimitMs(undefined, bytes), onSent, async (signal) => {
+  // (GPT Image takes minutes at its larger sizes and higher qualities: the longer limit throughout)
+  const json = await sentWithin(outer, answerLimitMs('large', bytes), onSent, async (signal, alive) => {
     let response: Response
     // Only text-to-image accepts the moderation parameter, so the "lower the
     // filter" tip is only worth showing there
@@ -144,7 +145,8 @@ export const callGenerateOpenai: GenerateCaller = async ({ apiKey, settings, ref
       )
     }
 
-    return (await response.json()) as OpenaiImagesResponse
+    // (read piece by piece: an answer that is coming in is not given up)
+    return JSON.parse(await readText(response, alive)) as OpenaiImagesResponse
   })
   const mimeType = `image/${json.output_format ?? outputFormat}`
   const images: ParsedImagePart[] = (json.data ?? [])
