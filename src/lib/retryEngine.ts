@@ -48,6 +48,8 @@ export async function runGeneration(
       references: params.references,
       singleSourcePrompt: params.singleSourcePrompt,
       enough: enough.signal,
+      // (a request went out: the page shows since when, and until when it is waited for)
+      onSent: (limitMs) => onEvent({ type: 'lane', lane, status: 'running', sentLimitMs: limitMs }),
     }
 
     while (true) {

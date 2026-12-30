@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai'
+import { answerLimitMs, withinLimit } from './answerLimit'
 import type { ParsedImagePart, ParsedResponse, Settings, ThinkingChoice } from '../types'
 import { getModel } from './models'
 import { captionedReferences, referenceName } from './mentions'
@@ -15,6 +16,9 @@ export interface GenerateParams {
   // still only waiting for something (the Google sign-in, see vertex.ts) has
   // no reason to go out then. Requests under way are not ended by it.
   enough?: AbortSignal
+  // Told each time a request goes out, with the limit on the wait for its
+  // answer (answerLimit.ts) — so that the page can show the wait
+  onSent?: (limitMs: number) => void
 }
 
 export type GenerateCaller = (params: GenerateParams, signal: AbortSignal) => Promise<ParsedResponse>
@@ -69,7 +73,7 @@ export const withInstructionInFront = (systemInstruction: string, parts: Part[])
   ...parts,
 ]
 
-export const callGenerate: GenerateCaller = async ({ apiKey, settings, references }, signal) => {
+export const callGenerate: GenerateCaller = async ({ apiKey, settings, references, onSent }, signal) => {
   const ai = getClient(apiKey)
   const model = getModel(settings.modelId)
   const { parts, systemInstruction } = promptParts(settings, references)
@@ -100,18 +104,23 @@ export const callGenerate: GenerateCaller = async ({ apiKey, settings, reference
         ]
       : null
 
+  // (a request that gets no answer is given up and sent again: answerLimit.ts)
+  const limitMs = answerLimitMs(model.supportsImageSize ? settings.imageSize : undefined)
   const doCall = (sys: string | null, callParts: Part[]) =>
-    ai.models.generateContent({
-      model: settings.modelId,
-      contents: [{ role: 'user', parts: callParts }],
-      config: {
-        responseModalities: ['TEXT', 'IMAGE'],
-        ...(sys ? { systemInstruction: sys } : {}),
-        ...(Object.keys(imageConfig).length > 0 ? { imageConfig } : {}),
-        ...(thinkingConfig ? { thinkingConfig } : {}),
-        ...(tools ? { tools } : {}),
-        abortSignal: signal,
-      },
+    withinLimit(signal, limitMs, (limited) => {
+      onSent?.(limitMs)
+      return ai.models.generateContent({
+        model: settings.modelId,
+        contents: [{ role: 'user', parts: callParts }],
+        config: {
+          responseModalities: ['TEXT', 'IMAGE'],
+          ...(sys ? { systemInstruction: sys } : {}),
+          ...(Object.keys(imageConfig).length > 0 ? { imageConfig } : {}),
+          ...(thinkingConfig ? { thinkingConfig } : {}),
+          ...(tools ? { tools } : {}),
+          abortSignal: limited,
+        },
+      })
     })
 
   let response

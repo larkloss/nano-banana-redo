@@ -161,10 +161,19 @@ Good to know:
 | Response with no image (text refusal) | yes | retry immediately |
 | 429 rate limit | no | wait (honors server `retryDelay`, else exponential backoff), retry |
 | 5xx / network error | no | exponential backoff, retry (gives up after 6 consecutive) |
+| No answer within the limit (Google's models) | no | give the request up, back off, send it again (gives up after 6 consecutive) |
 | 400/401/403/404 (bad key, no model access) | — | abort with a clear message |
 
 The **Stop** button aborts instantly, including mid-request and mid-backoff; collected
 images are kept.
+
+A request to one of Google's models that is on its way is shown as that — "waiting for the
+answer · 1:42" — so a long wait does not look like a page that hangs. A request has no end
+of its own in a browser, so each gets a limit: five minutes, eight for a 4K picture (Google
+asks for at least five there). One that runs into it is given up and sent again. The limit
+is generous on purpose: Google may still finish — and bill — a request the page gave up on.
+The wait for a Google sign-in is not part of it. `?answerLimit=<seconds>` in the address
+sets another limit, to try things out.
 
 ## How the region editor works
 

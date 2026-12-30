@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { AnswerWait } from '../run/RunBar'
 import type { RunState, Settings } from '../../types'
 import { studioReferenceSlots } from '../../hooks/useEditStudio'
 import type { EditRequest, EditSession, EditTurn, EditVersion } from '../../hooks/useEditStudio'
@@ -1170,6 +1171,8 @@ function TurnView({
   const refusals = Math.max(0, attempts - answers)
   const lastFailure = live ? live.lastFailure : turn.lastFailure
   const waiting = live?.lanes.find((l) => l.status === 'backoff')
+  // (a request on its way: shown with how long it has been waited for)
+  const onItsWay = live?.lanes.find((l) => l.status === 'running' && l.sentAt)
 
   return (
     <div className="space-y-2">
@@ -1231,6 +1234,11 @@ function TurnView({
                 stop
               </button>
             </div>
+            {onItsWay && (
+              <p className="text-[11px] text-zinc-500">
+                <AnswerWait lane={onItsWay} />
+              </p>
+            )}
             {waiting ? (
               <p className="text-[11px] text-amber-400">{friendlyReason(waiting.lastReason)} — retrying shortly</p>
             ) : (

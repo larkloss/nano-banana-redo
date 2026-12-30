@@ -94,6 +94,12 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
       <span className="text-xs text-zinc-400">
         <span className="mr-2 inline-block h-2 w-2 animate-pulse rounded-full bg-blue-400 align-middle" />
         {counters}
+        {singleLaneBackoff?.status === 'running' && singleLaneBackoff.sentAt && (
+          <>
+            <span className="mx-2 text-zinc-700">·</span>
+            <AnswerWait lane={singleLaneBackoff} />
+          </>
+        )}
         {singleLaneBackoff?.status === 'backoff' ? (
           <>
             <span className="mx-2 text-zinc-700">·</span>
@@ -159,7 +165,7 @@ function LaneChip({ index, lane, noun }: { index: number; lane: LaneState; noun:
   return (
     <span className={`rounded-full border px-2.5 py-1 text-[10px] ${style}`} title={lane.lastReason ?? undefined}>
       {noun} {index + 1}:{' '}
-      {lane.status === 'running' && 'generating…'}
+      {lane.status === 'running' && (lane.sentAt ? <AnswerWait lane={lane} /> : 'generating…')}
       {lane.status === 'idle' && 'waiting'}
       {lane.status === 'done' && 'finished'}
       {lane.status === 'backoff' && <BackoffText lane={lane} />}
@@ -176,6 +182,30 @@ function BackoffText({ lane }: { lane: LaneState }) {
     </span>
   )
 }
+
+// A request on its way: how long it has been waited for — and, once that is
+// more than a minute, when it is given up and sent again (answerLimit.ts),
+// so that a long wait does not look like a page that hangs
+export function AnswerWait({ lane }: { lane: LaneState }) {
+  const waited = useElapsed(lane.sentAt ?? null)
+  if (waited === null) return <span>waiting for the answer…</span>
+  const limit = lane.answerBy && lane.sentAt ? Math.round((lane.answerBy - lane.sentAt) / 1000) : null
+  return (
+    <span
+      data-answer-wait
+      title={
+        limit === null
+          ? undefined
+          : `The request is on its way. If no answer has come after ${clock(limit)}, it is sent again — that is not counted as a try.`
+      }
+    >
+      waiting for the answer · {clock(waited)}
+      {limit !== null && waited >= 60 && <span className="text-zinc-500"> (sent again at {clock(limit)} if none comes)</span>}
+    </span>
+  )
+}
+
+const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 
 function ProgressBar({ runState, isRunning }: { runState: RunState; isRunning: boolean }) {
   if (runState.status === 'idle') return null
@@ -196,6 +226,19 @@ function ProgressBar({ runState, isRunning }: { runState: RunState; isRunning: b
       />
     </div>
   )
+}
+
+// Whole seconds since a moment
+function useElapsed(since: number | null): number | null {
+  const [seconds, setSeconds] = useState<number | null>(null)
+  useEffect(() => {
+    if (since === null) return
+    const update = () => setSeconds(Math.max(0, Math.floor((Date.now() - since) / 1000)))
+    update()
+    const timer = setInterval(update, 250)
+    return () => clearInterval(timer)
+  }, [since])
+  return since === null ? null : seconds
 }
 
 function useCountdown(until: number | null): number | null {

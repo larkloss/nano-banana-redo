@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
+import { IDLE_LANE, laneAfter } from '../lib/laneState'
 import type { EngineEvent, GeneratedImage, LaneState, ParsedImagePart, RunState, RunSummary, Settings } from '../types'
 import { callGenerate } from '../lib/gemini'
 import { callGenerateVertex } from '../lib/vertex'
@@ -70,7 +71,7 @@ export function useRetryRun() {
         target: settings.targetCount,
         attempts: 0,
         cap: settings.attemptsCap,
-        lanes: keys.map<LaneState>(() => ({ status: 'idle', lastReason: null, backoffUntil: null })),
+        lanes: keys.map<LaneState>(() => IDLE_LANE),
         ...(options.vertex ? { laneNoun: 'Request' } : {}),
         lastFailure: null,
         errorMessage: null,
@@ -110,15 +111,7 @@ export function useRetryRun() {
         } else if (event.type === 'lane') {
           setRunState((prev) => ({
             ...prev,
-            lanes: prev.lanes.map((laneState, i) =>
-              i === event.lane
-                ? {
-                    status: event.status,
-                    lastReason: event.reason ?? laneState.lastReason,
-                    backoffUntil: event.status === 'backoff' ? (event.backoffUntil ?? null) : null,
-                  }
-                : laneState,
-            ),
+            lanes: prev.lanes.map((laneState, i) => (i === event.lane ? laneAfter(laneState, event) : laneState)),
           }))
         }
       }

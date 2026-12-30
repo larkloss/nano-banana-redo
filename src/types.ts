@@ -154,6 +154,11 @@ export interface LaneState {
   status: LaneStatus
   lastReason: string | null
   backoffUntil: number | null
+  // A request is on its way: since when, and when it is given up and sent
+  // again if no answer has come (see answerLimit.ts). Not known for every
+  // provider: left out, or null.
+  sentAt?: number | null
+  answerBy?: number | null
 }
 
 export interface RunState {
@@ -280,7 +285,15 @@ export type EngineEvent =
   | { type: 'image'; image: ParsedImagePart; attempt: number; lane: number }
   | { type: 'progress'; collected: number; attempts: number; cap: number }
   | { type: 'failure'; reason: string; attempts: number; cap: number; lane: number }
-  | { type: 'lane'; lane: number; status: LaneStatus; reason?: string; backoffUntil?: number }
+  | {
+      type: 'lane'
+      lane: number
+      status: LaneStatus
+      reason?: string
+      backoffUntil?: number
+      // (with 'running': a request went out just now, with this limit on the wait for its answer)
+      sentLimitMs?: number
+    }
 
 export interface RunSummary {
   result: 'complete' | 'cap-reached' | 'stopped' | 'error'

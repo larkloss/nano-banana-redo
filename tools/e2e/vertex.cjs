@@ -135,7 +135,7 @@ async function makeHelper(browser) {
 //   gis        how the stand-in sign-in behaves to begin with
 //   noScript   Google's script can't be fetched at all
 //   scriptDelay  … or takes this long to arrive (ms)
-async function open(browser, helper, pictures, { access = {}, settings = {}, keys = {}, cloud = false, local = false, page = PAGE, gis = {}, noScript = false, scriptDelay = 0 } = {}) {
+async function open(browser, helper, pictures, { access = {}, settings = {}, keys = {}, cloud = false, local = false, page = PAGE, gis = {}, noScript = false, scriptDelay = 0, query = '' } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 950 } })
   await context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => undefined)
   const p = await context.newPage()
@@ -226,7 +226,7 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
   await context.route(VERTEX + '/**', (route) => answer(route, net.vertex))
   await context.route(GEMINI + '/**', (route) => answer(route, net.gemini))
 
-  const address = local ? 'file://' + page : ORIGIN + '/'
+  const address = local ? 'file://' + page : ORIGIN + '/' + query
   await p.goto(address)
   await p.evaluate(({ settings, keys, access, ACCESS_KEY }) => {
     localStorage.clear()
@@ -1409,6 +1409,122 @@ const image = (call) => config(call).imageConfig || {}
     await run(odd.p)
     check('a stored value that is neither is read as “off”: the least filtering', (await least(odd.p)) === 'yes' && same(odd.net.vertex[0].body.safetySettings, ALL_OFF))
     await close(odd.p, odd.context)
+  }
+
+  // ---- 5d. A request that gets no answer: shown as a wait, given up at its limit, sent again ----
+  const answerWait = (p, within = 'main') => p.locator(`${within} [data-answer-wait]`)
+  const stopButton = (p) => p.locator('main button', { hasText: /^Stop$/ })
+  {
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=3' })
+    net.script.push({ hold: true })
+    let before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await answerWait(p).waitFor()
+    await sleep(1300)
+    const waiting = { text: await answerWait(p).innerText(), title: await answerWait(p).getAttribute('title'), bar: await barText(p) }
+    check('a request on its way is shown as that, with how long it has been waited for and when it is given up', /waiting for the answer · 0:0[12]/.test(waiting.text) && /0 of 1 ready/.test(waiting.bar) && /after 0:03, it is sent again/.test(waiting.title || ''), `${short(waiting.bar, 100)} · ${waiting.title}`)
+    await p.waitForFunction(() => /No answer in 3 s — retrying/.test(document.querySelector('main').innerText), null, { timeout: 15000 })
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    let bar = await barText(p)
+    check('a request that gets no answer within the limit is given up and sent again, the same request — the run goes on, and the wait is not counted as a try', /All 1 image are ready/.test(bar) && /1 try/.test(bar) && net.vertex.length === 2 && same(net.vertex[0].body, net.vertex[1].body) && bearer(net.vertex[0]) === bearer(net.vertex[1]), short(bar, 100))
+
+    // Stop while it waits
+    net.held.length = 0
+    net.script.push({ hold: true })
+    before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await answerWait(p).waitFor()
+    await stopButton(p).click()
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 30000 })
+    const sent = net.vertex.length
+    await sleep(4000)
+    bar = await barText(p)
+    check('Stop ends the wait at once, as a stopped run — nothing is sent again afterwards', /Stopped/.test(bar) && !/No answer/.test(bar) && net.vertex.length === sent && sent === 3 && (await answerWait(p).count()) === 0, short(bar, 100))
+    net.script.length = 0
+
+    // An edit in the studio, and a painted one
+    await openStudio(p)
+    net.script.push({ hold: true })
+    let turn = await apply(p, 'make it warmer', { wait: false })
+    await answerWait(p, DLG).waitFor()
+    const inStudio = await answerWait(p, DLG).innerText()
+    let text = await finished(p, turn, 60000)
+    check('an edit in the studio shows the same wait, and is sent again when no answer comes', /waiting for the answer · 0:0\d/.test(inStudio) && /Done/.test(text) && net.vertex.length === sent + 2, `${inStudio} · ${short(text, 80)}`)
+    await p.locator(`${DLG} section:nth-of-type(1) button:has(img[alt="Original"])`).first().click()
+    await frame(p)
+    await paint(p, [0.3, 0.4], [0.6, 0.5])
+    net.script.push({ hold: true })
+    turn = await apply(p, 'turn it into green glass', { wait: false })
+    await answerWait(p, DLG).waitFor()
+    text = await finished(p, turn, 60000)
+    const painted = net.vertex.slice(sent + 2)
+    check('… and so is a painted edit', /Done/.test(text) && painted.length === 2 && painted.every((c) => c.body.contents[0].parts.some((part) => part.imageMetadata)), short(text, 80))
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    net.held.splice(0).forEach((release) => release())
+    await close(p, context)
+  }
+  {
+    // The wait for a sign-in is not a wait for an answer
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=2', gis: { mode: 'blocked' } })
+    await generateButton(p).click()
+    await banner(p).waitFor()
+    await sleep(5000)
+    const bar = await barText(p)
+    check('the wait for a sign-in is not under the limit: well past it, nothing was given up — the run still waits for the click', net.vertex.length === 0 && !/No answer/.test(bar) && (await banner(p).count()) === 1 && (await answerWait(p).count()) === 0, short(bar, 100))
+    await setGis(p, { mode: 'click-only' })
+    const ended = await p.evaluate(() => window.__ended)
+    await banner(p).locator('button').click()
+    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 })
+    check('… and goes on with it', /All 1 image are ready/.test(await barText(p)) && net.vertex.length === 1)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // With a Gemini API key: the same limit, on the generation and on a painted edit
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=3', access: null, keys: { 'nbr.apiKey': 'AIza-made-up-key' } })
+    net.script.push({ hold: true })
+    const before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await answerWait(p).waitFor()
+    const waiting = await answerWait(p).innerText()
+    await p.waitForFunction(() => /No answer in 3 s — retrying/.test(document.querySelector('main').innerText), null, { timeout: 15000 })
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    const bar = await barText(p)
+    check('with a Gemini API key it is the same: the wait is shown, and a request without an answer is sent again without costing a try', /waiting for the answer/.test(waiting) && /All 1 image are ready/.test(bar) && /1 try/.test(bar) && net.gemini.length === 2 && net.vertex.length === 0 && same(net.gemini[0].body, net.gemini[1].body), short(bar, 100))
+    await openStudio(p)
+    await paint(p, [0.3, 0.4], [0.6, 0.5])
+    net.script.push({ hold: true })
+    const turn = await apply(p, 'turn it into green glass', { wait: false })
+    await answerWait(p, DLG).waitFor()
+    const text = await finished(p, turn, 60000)
+    const painted = net.gemini.slice(2)
+    check('… and a painted edit likewise', /Done/.test(text) && painted.length === 2 && painted.every((c) => c.body.contents[0].parts.some((part) => part.imageMetadata)), short(text, 80))
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    net.held.splice(0).forEach((release) => release())
+    await close(p, context)
+  }
+  {
+    // The limits as they are without the address setting them
+    const limitOf = async (settings) => {
+      const { p, net, context } = await open(browser, helper, pictures, { settings })
+      net.script.push({ hold: true })
+      const before = await p.evaluate(() => window.__ended)
+      await generateButton(p).click()
+      await answerWait(p).waitFor()
+      const title = await answerWait(p).getAttribute('title')
+      await stopButton(p).click()
+      await p.waitForFunction((before) => window.__ended > before, before, { timeout: 30000 })
+      net.held.splice(0).forEach((release) => release())
+      await close(p, context)
+      return title || ''
+    }
+    const usual = await limitOf({})
+    const large = await limitOf({ imageSize: '4K' })
+    check('the limit is five minutes — eight for a 4K picture, for which Google asks for at least five', /after 5:00, it is sent again/.test(usual) && /after 8:00, it is sent again/.test(large), `${usual} · ${large}`)
   }
 
   // ---- 6. What is offered, and what is missing ------------------------------------------------
