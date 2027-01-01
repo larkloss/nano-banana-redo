@@ -1,4 +1,5 @@
 import type { OpenaiQuality, OpenaiSizeTier, ParsedImagePart, ParsedResponse, Settings } from '../types'
+import { answerLimitMs, readText, sentWithin } from './answerLimit'
 import type { GenerateCaller } from './gemini'
 import { base64ToBlob } from './imageUtils'
 import { withNumberedReferences } from './mentions'
@@ -90,7 +91,7 @@ function clampQuality(quality: OpenaiQuality, modelId: string): OpenaiQuality {
   return quality
 }
 
-export const callGenerateOpenai: GenerateCaller = async ({ apiKey, settings, references }, signal) => {
+export const callGenerateOpenai: GenerateCaller = async ({ apiKey, settings, references, onSent }, outer) => {
   const modelId = effectiveOpenaiModelId(settings)
   const outputFormat = settings.format === 'jpg' ? 'jpeg' : 'png'
   const common: Record<string, string | number> = {
@@ -107,39 +108,46 @@ export const callGenerateOpenai: GenerateCaller = async ({ apiKey, settings, ref
     output_format: outputFormat,
   }
 
-  let response: Response
-  // Only text-to-image accepts the moderation parameter, so the "lower the
-  // filter" tip is only worth showing there
-  const canLowerFilter = references.length === 0 && settings.openaiModeration !== 'low'
-  if (references.length === 0) {
-    // moderation is a generations-only parameter
-    response = await send(
-      GENERATE_ENDPOINT,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ ...common, moderation: settings.openaiModeration }),
-      },
-      signal,
-      canLowerFilter,
-    )
-  } else {
-    // No input_fidelity: GPT Image 2 and later process every reference at high
-    // fidelity automatically and reject the parameter outright.
-    const form = new FormData()
-    for (const [key, value] of Object.entries(common)) form.append(key, String(value))
-    references.slice(0, MAX_OPENAI_SOURCES).forEach((ref, i) => {
-      form.append('image[]', base64ToBlob(ref.base64, ref.mimeType), `reference-${i + 1}.${extensionFor(ref.mimeType)}`)
-    })
-    response = await send(
-      EDIT_ENDPOINT,
-      { method: 'POST', headers: { Authorization: `Bearer ${apiKey}` }, body: form },
-      signal,
-      canLowerFilter,
-    )
-  }
+  // Under the limit every request has: one that gets no answer is given up
+  // and sent again (answerLimit.ts)
+  const bytes = references.reduce((sum, reference) => sum + reference.base64.length, 0)
+  // (GPT Image takes minutes at its larger sizes and higher qualities: the longer limit throughout)
+  const json = await sentWithin(outer, answerLimitMs('large', bytes), onSent, async (signal, alive) => {
+    let response: Response
+    // Only text-to-image accepts the moderation parameter, so the "lower the
+    // filter" tip is only worth showing there
+    const canLowerFilter = references.length === 0 && settings.openaiModeration !== 'low'
+    if (references.length === 0) {
+      // moderation is a generations-only parameter
+      response = await send(
+        GENERATE_ENDPOINT,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({ ...common, moderation: settings.openaiModeration }),
+        },
+        signal,
+        canLowerFilter,
+      )
+    } else {
+      // No input_fidelity: GPT Image 2 and later process every reference at high
+      // fidelity automatically and reject the parameter outright.
+      const form = new FormData()
+      for (const [key, value] of Object.entries(common)) form.append(key, String(value))
+      references.slice(0, MAX_OPENAI_SOURCES).forEach((ref, i) => {
+        form.append('image[]', base64ToBlob(ref.base64, ref.mimeType), `reference-${i + 1}.${extensionFor(ref.mimeType)}`)
+      })
+      response = await send(
+        EDIT_ENDPOINT,
+        { method: 'POST', headers: { Authorization: `Bearer ${apiKey}` }, body: form },
+        signal,
+        canLowerFilter,
+      )
+    }
 
-  const json = (await response.json()) as OpenaiImagesResponse
+    // (read piece by piece: an answer that is coming in is not given up)
+    return JSON.parse(await readText(response, alive)) as OpenaiImagesResponse
+  })
   const mimeType = `image/${json.output_format ?? outputFormat}`
   const images: ParsedImagePart[] = (json.data ?? [])
     .map((entry) => entry.b64_json)

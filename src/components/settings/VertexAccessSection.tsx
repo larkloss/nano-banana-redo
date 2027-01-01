@@ -147,7 +147,7 @@ function SignInRow({ hosted, ready }: { hosted: boolean; ready: boolean }) {
   }[state.status]
   const text = {
     'signed-out': 'Not signed in',
-    'signing-in': 'Signing in — see Google’s window…',
+    'signing-in': state.scriptSlow ? 'Signing in — Google’s script has not loaded yet…' : 'Signing in — see Google’s window…',
     'signed-in': `Signed in until ${state.expiresAt ? clock(state.expiresAt) : 'later'}`,
     needed: state.before ? 'Sign-in needed again' : 'Sign-in needed',
     error: 'Sign-in failed',

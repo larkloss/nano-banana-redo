@@ -1,4 +1,5 @@
 import type { GenerateCaller } from './gemini'
+import { answerLimitMs, NoAnswer, readBlob, readText, sentWithin, withinLimit, type Sent } from './answerLimit'
 import { withOmniTags } from './mentions'
 
 // Gemini Omni video generation goes through the Interactions API — a different
@@ -32,7 +33,7 @@ interface Interaction {
   error?: { message?: string }
 }
 
-export const callGenerateOmni: GenerateCaller = async ({ apiKey, settings, references }, signal) => {
+export const callGenerateOmni: GenerateCaller = async ({ apiKey, settings, references, onSent }, signal) => {
   const delivery = INLINE_RESOLUTIONS.has(settings.omniResolution) ? 'inline' : 'uri'
   const parts: InputPart[] = [
     ...references.map((r) => ({ type: 'image' as const, data: r.base64, mime_type: r.mimeType })),
@@ -52,7 +53,7 @@ export const callGenerateOmni: GenerateCaller = async ({ apiKey, settings, refer
     },
   }
 
-  let interaction = await post<Interaction>('/interactions', body, apiKey, signal)
+  let interaction = await post<Interaction>('/interactions', body, apiKey, signal, onSent)
 
   // Defensive: if the service ever answers asynchronously, wait it out rather
   // than reporting an empty result
@@ -64,7 +65,7 @@ export const callGenerateOmni: GenerateCaller = async ({ apiKey, settings, refer
     if (Date.now() > deadline) throw new Error('Omni video generation timed out')
     await sleep(FILE_POLL_INTERVAL_MS, signal)
     throwIfAborted(signal)
-    interaction = await get<Interaction>(`/interactions/${interaction.id}`, apiKey, signal)
+    interaction = (await look<Interaction>(`/interactions/${interaction.id}`, apiKey, signal)) ?? interaction
   }
 
   const video = extractVideo(interaction)
@@ -103,32 +104,80 @@ async function downloadWhenReady(uri: string, apiKey: string, signal: AbortSigna
   const deadline = Date.now() + FILE_POLL_TIMEOUT_MS
   for (;;) {
     throwIfAborted(signal)
-    const info = await get<{ state?: string | { name?: string } }>(`/files/${fileId}`, apiKey, signal)
-    const state = typeof info.state === 'string' ? info.state : info.state?.name
+    const info = await look<{ state?: string | { name?: string } }>(`/files/${fileId}`, apiKey, signal)
+    const state = typeof info?.state === 'string' ? info.state : info?.state?.name
     if (state === 'ACTIVE') break
     if (state === 'FAILED') throw new Error('Omni video processing failed')
     if (Date.now() > deadline) throw new Error('Timed out waiting for the Omni video to finish processing')
     await sleep(FILE_POLL_INTERVAL_MS, signal)
   }
 
-  const response = await request(`/files/${fileId}:download?alt=media`, { method: 'GET' }, apiKey, signal)
-  const blob = await response.blob()
-  return blobToBase64(blob)
+  const download = () => withinLimit(signal, answerLimitMs(), async (limited, alive) => {
+    const response = await request(`/files/${fileId}:download?alt=media`, { method: 'GET' }, apiKey, limited)
+    // (a video is large: every piece that arrives starts the wait afresh)
+    return readBlob(response, alive)
+  })
+  // A download that stalls is asked for again, twice. After that it is not
+  // left to the retry engine: the video is made, and a new try would make —
+  // and bill — another. (`explained`: said as it is, and the end of the lane.)
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await blobToBase64(await download())
+    } catch (err) {
+      if (!(err instanceof NoAnswer)) throw err
+      if (attempt >= 3) {
+        const explained =
+          'The video was made, but its download stalled three times — check the connection. ' +
+          'It was not made again, which would cost again.'
+        throw Object.assign(new Error(explained), { explained })
+      }
+    }
+  }
 }
 
-async function post<T>(path: string, body: unknown, apiKey: string, signal: AbortSignal): Promise<T> {
-  const response = await request(
-    path,
-    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
-    apiKey,
-    signal,
-  )
-  return (await response.json()) as T
+// Each request is under a limit of its own (answerLimit.ts). The asking for
+// the video is answered only when the video is made, so it gets a long one
+// (a video given up is a video made, and paid for, again); a look at how far
+// the video is gets a minute; the download is read piece by piece, and is
+// given up only when nothing has come for the time a picture gets.
+const LOOK_LIMIT_MS = 60_000
+
+function post<T>(
+  path: string,
+  body: unknown,
+  apiKey: string,
+  signal: AbortSignal,
+  onSent?: (sent: Sent) => void,
+): Promise<T> {
+  const payload = JSON.stringify(body)
+  return sentWithin(signal, answerLimitMs('video', payload.length), onSent, async (limited, alive) => {
+    const response = await request(
+      path,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload },
+      apiKey,
+      limited,
+    )
+    return JSON.parse(await readText(response, alive)) as T
+  })
 }
 
-async function get<T>(path: string, apiKey: string, signal: AbortSignal): Promise<T> {
-  const response = await request(path, { method: 'GET' }, apiKey, signal)
-  return (await response.json()) as T
+// A look at how far the video is. One that gets no answer is not the end of
+// the try (that would have the video made again): null, and the next look
+// asks again, until the video's own deadline.
+async function look<T>(path: string, apiKey: string, signal: AbortSignal): Promise<T | null> {
+  try {
+    return await get<T>(path, apiKey, signal)
+  } catch (err) {
+    if (err instanceof NoAnswer) return null
+    throw err
+  }
+}
+
+function get<T>(path: string, apiKey: string, signal: AbortSignal): Promise<T> {
+  return withinLimit(signal, Math.min(LOOK_LIMIT_MS, answerLimitMs()), async (limited) => {
+    const response = await request(path, { method: 'GET' }, apiKey, limited)
+    return (await response.json()) as T
+  })
 }
 
 async function request(path: string, init: RequestInit, apiKey: string, signal: AbortSignal): Promise<Response> {

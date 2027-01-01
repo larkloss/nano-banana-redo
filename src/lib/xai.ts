@@ -1,4 +1,5 @@
 import type { ParsedImagePart, ParsedResponse, Settings } from '../types'
+import { answerLimitMs, readBlob, readText, sentWithin, type Sent } from './answerLimit'
 import type { GenerateCaller } from './gemini'
 import { base64ToBlob } from './imageUtils'
 import { isModerationMessage } from './errors'
@@ -63,7 +64,10 @@ function extractModelIds(json: unknown): string[] {
     .filter((id): id is string => typeof id === 'string' && id.length > 0)
 }
 
-export const callGenerateXai: GenerateCaller = async ({ apiKey, settings, references, singleSourcePrompt }, signal) => {
+export const callGenerateXai: GenerateCaller = async (
+  { apiKey, settings, references, singleSourcePrompt, onSent },
+  signal,
+) => {
   const modelId = effectiveXaiModelId(settings)
   const base = {
     model: modelId,
@@ -85,14 +89,14 @@ export const callGenerateXai: GenerateCaller = async ({ apiKey, settings, refere
   })
 
   if (sources.length === 0) {
-    return post(GENERATE_ENDPOINT, { ...base, n: 1, aspect_ratio: settings.aspectRatio }, apiKey, signal)
+    return post(GENERATE_ENDPOINT, { ...base, n: 1, aspect_ratio: settings.aspectRatio }, apiKey, signal, onSent)
   }
 
   const singleBody = { ...base, ...ratioOverride, image: part(sources[0]) }
-  if (sources.length === 1) return post(EDIT_ENDPOINT, singleBody, apiKey, signal)
+  if (sources.length === 1) return post(EDIT_ENDPOINT, singleBody, apiKey, signal, onSent)
 
   try {
-    return await post(EDIT_ENDPOINT, { ...base, ...ratioOverride, images: sources.map(part) }, apiKey, signal)
+    return await post(EDIT_ENDPOINT, { ...base, ...ratioOverride, images: sources.map(part) }, apiKey, signal, onSent)
   } catch (err) {
     // Multi-source editing is documented separately from the single-image
     // form; if this shape is rejected, still produce an image from the first
@@ -103,22 +107,38 @@ export const callGenerateXai: GenerateCaller = async ({ apiKey, settings, refere
     // (an arrow guide) is swapped for one that stands on its own
     const alone =
       singleSourcePrompt ?? (settings.imagesExplained ? settings.prompt : withNumberedReferences(settings.prompt, 1))
-    return post(EDIT_ENDPOINT, { ...singleBody, prompt: alone }, apiKey, signal)
+    return post(EDIT_ENDPOINT, { ...singleBody, prompt: alone }, apiKey, signal, onSent)
   }
 }
 
-async function post(
+// (under the limit every request has: one that gets no answer is given up
+// and sent again — answerLimit.ts)
+function post(
   endpoint: string,
   body: Record<string, unknown>,
   apiKey: string,
   signal: AbortSignal,
+  onSent?: (sent: Sent) => void,
+): Promise<ParsedResponse> {
+  const payload = JSON.stringify(body)
+  const what = body.resolution === '2k' ? 'large' : 'picture'
+  return sentWithin(signal, answerLimitMs(what, payload.length), onSent, (limited, alive) =>
+    exchange(endpoint, payload, apiKey, limited, alive),
+  )
+}
+async function exchange(
+  endpoint: string,
+  payload: string,
+  apiKey: string,
+  signal: AbortSignal,
+  alive: () => void,
 ): Promise<ParsedResponse> {
   let response: Response
   try {
     response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify(body),
+      body: payload,
       signal,
     })
   } catch (err) {
@@ -140,11 +160,12 @@ async function post(
     })
   }
 
-  const json = (await response.json()) as XaiImageResponse
+  // (read piece by piece: an answer that is coming in is not given up)
+  const json = JSON.parse(await readText(response, alive)) as XaiImageResponse
   const entries = Array.isArray(json.data) ? json.data : []
   const images: ParsedImagePart[] = []
   for (const entry of entries) {
-    const parsed = await toImagePart(entry, signal)
+    const parsed = await toImagePart(entry, signal, alive)
     if (parsed) images.push(parsed)
   }
 
@@ -186,7 +207,7 @@ async function normalizeSource(ref: ParsedImagePart): Promise<ParsedImagePart> {
   return { base64: await blobToBase64(blob), mimeType: 'image/png' }
 }
 
-async function toImagePart(entry: XaiImageEntry, signal: AbortSignal): Promise<ParsedImagePart | null> {
+async function toImagePart(entry: XaiImageEntry, signal: AbortSignal, alive: () => void): Promise<ParsedImagePart | null> {
   if (typeof entry.b64_json === 'string' && entry.b64_json) {
     // Docs return raw base64, but tolerate a data: URI wrapper
     const match = entry.b64_json.match(/^data:([^;]+);base64,(.*)$/)
@@ -197,7 +218,7 @@ async function toImagePart(entry: XaiImageEntry, signal: AbortSignal): Promise<P
   if (typeof entry.url === 'string' && entry.url) {
     const res = await fetch(entry.url, { signal })
     if (!res.ok) return null
-    const blob = await res.blob()
+    const blob = await readBlob(res, alive)
     return { base64: await blobToBase64(blob), mimeType: blob.type || 'image/jpeg' }
   }
   return null

@@ -9,6 +9,7 @@ import {
 } from './gemini'
 import { jsonText } from './errors'
 import { getModel } from './models'
+import { answerLimitMs, readText, sentWithin, type Sent } from './answerLimit'
 import { getGoogleAccess, onGoogleAccessChange } from './googleAccess'
 import { dropToken, getAccessToken } from './vertexAuth'
 
@@ -383,7 +384,7 @@ export async function vertexGenerate(
   modelId: string,
   body: string,
   signal: AbortSignal,
-  options: { stream?: boolean; enough?: AbortSignal } = {},
+  options: { stream?: boolean; enough?: AbortSignal; onSent?: (sent: Sent) => void } = {},
 ): Promise<ParsedResponse> {
   const model = getModel(modelId)
   const { projectId } = getGoogleAccess()
@@ -392,12 +393,44 @@ export async function vertexGenerate(
   const url = `${project}/publishers/google/models/${name}:${
     options.stream ? 'streamGenerateContent?alt=sse' : 'generateContent'
   }`
-  const post = (token: string, payload: string) =>
-    fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: payload,
-      signal,
+  // One request, from the moment it goes out to the last byte of its answer
+  // — under a limit: one that gets no answer, or whose answer stops
+  // arriving, is given up and sent again (answerLimit.ts). The wait for a
+  // sign-in is not part of it.
+  interface Raw {
+    ok: boolean
+    status: number
+    text: string
+    // (the answer broke off in a way that is neither Stop nor a lost connection)
+    unread?: boolean
+  }
+  const post = (token: string, payload: string): Promise<Raw> =>
+    sentWithin(signal, answerLimitMs(options.stream ? 'large' : 'picture', payload.length), options.onSent, async (limited, alive) => {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: payload,
+        signal: limited,
+      })
+      // (turned away as not signed in: the sign-in is renewed at once, whatever the answer goes on to say)
+      if (response.status === 401) {
+        void response.body?.cancel().catch(() => undefined)
+        return { ok: false, status: 401, text: '' }
+      }
+      if (!response.ok) {
+        const text = await readText(response, alive).catch((err: unknown) => {
+          if (limited.aborted) throw err
+          return ''
+        })
+        return { ok: false, status: response.status, text }
+      }
+      try {
+        return { ok: true, status: response.status, text: await readText(response, alive) }
+      } catch (err) {
+        // (given up, stopped, or the connection lost half-way: for the retry engine)
+        if (limited.aborted || err instanceof TypeError) throw err
+        return { ok: true, status: response.status, text: '', unread: true }
+      }
     })
   // The wait for a sign-in ends on Stop — and when the run has all its
   // pictures (`enough`): this request is not needed then. Once it is on its
@@ -409,7 +442,6 @@ export async function vertexGenerate(
     token = await getAccessToken(whileWaiting)
     let response = await post(token, payload)
     if (response.status === 401) {
-      void response.body?.cancel().catch(() => undefined)
       dropToken(token)
       token = await getAccessToken(whileWaiting)
       response = await post(token, payload)
@@ -442,10 +474,11 @@ export async function vertexGenerate(
   }
   const exchange = async (payload: string): Promise<Reply> => {
     const response = await send(payload)
-    if (!response.ok) return { status: response.status, text: (await response.text().catch(() => '')).trim() }
+    if (!response.ok) return { status: response.status, text: response.text.trim() }
+    if (response.unread) return { status: 200, text: '' }
     let answer: ApiResponse
     try {
-      answer = readAnswer(await response.text())
+      answer = readAnswer(response.text)
     } catch (err) {
       if (signal.aborted) throw err
       // (a connection lost half-way is for the retry engine: tried again)
@@ -678,7 +711,7 @@ function explain(
 
 // The Vertex AI counterpart of callGenerate (gemini.ts): the same inputs,
 // the same result shape
-export const callGenerateVertex: GenerateCaller = async ({ settings, references, enough }, signal) => {
+export const callGenerateVertex: GenerateCaller = async ({ settings, references, enough, onSent }, signal) => {
   const model = getModel(settings.modelId)
   const { parts, systemInstruction } = promptParts(settings, references)
 
@@ -718,14 +751,15 @@ export const callGenerateVertex: GenerateCaller = async ({ settings, references,
   // (4K: asked for as a stream, see vertexGenerate)
   const stream = model.supportsImageSize && settings.imageSize === '4K'
 
+  const sending = { stream, enough, onSent }
   try {
-    return await vertexGenerate(settings.modelId, body(systemInstruction || null, parts), signal, { stream, enough })
+    return await vertexGenerate(settings.modelId, body(systemInstruction || null, parts), signal, sending)
   } catch (err) {
     // A model that rejects the systemInstruction field gets the instruction
     // in front of the user content instead, so it still applies
     if (systemInstruction && isSystemInstructionUnsupported(err)) {
       const parts2 = withInstructionInFront(systemInstruction, parts)
-      return vertexGenerate(settings.modelId, body(null, parts2), signal, { stream, enough })
+      return vertexGenerate(settings.modelId, body(null, parts2), signal, sending)
     }
     throw err
   }

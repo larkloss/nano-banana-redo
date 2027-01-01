@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
+import { IDLE_LANE, laneAfter } from '../../lib/laneState'
 import type { EngineEvent, LaneState, RunState } from '../../types'
 import type { BaseImage, Candidate, EditSettings, Shape } from '../types'
 import { callGenerate } from '../../lib/gemini'
@@ -44,7 +45,7 @@ export function useEditEngine() {
         target: settings.candidates,
         attempts: 0,
         cap: settings.attemptsCap,
-        lanes: keys.map<LaneState>(() => ({ status: 'idle', lastReason: null, backoffUntil: null })),
+        lanes: keys.map<LaneState>(() => IDLE_LANE),
         lastFailure: null,
         errorMessage: null,
       })
@@ -90,15 +91,7 @@ export function useEditEngine() {
         } else if (event.type === 'lane') {
           setRunState((prev) => ({
             ...prev,
-            lanes: prev.lanes.map((laneState, i) =>
-              i === event.lane
-                ? {
-                    status: event.status,
-                    lastReason: event.reason ?? laneState.lastReason,
-                    backoffUntil: event.status === 'backoff' ? (event.backoffUntil ?? null) : null,
-                  }
-                : laneState,
-            ),
+            lanes: prev.lanes.map((laneState, i) => (i === event.lane ? laneAfter(laneState, event) : laneState)),
           }))
         }
       }

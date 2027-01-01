@@ -33,6 +33,8 @@ const HOLD_NOTICE_MS = 2500
 // A sign-in no click asked for that has not answered after this long is
 // taken for one that needs a click (its answer still counts if it comes)
 const QUIET_PATIENCE_MS = 20_000
+// How long a sign-in waits for Google's script before the page says that it is the script it waits for
+const SCRIPT_PATIENCE_MS = 20_000
 // How long "Sign out" waits for Google to confirm before it is done anyway
 const REVOKE_PATIENCE_MS = 5000
 
@@ -69,6 +71,8 @@ export interface SignInState {
   waiting: boolean
   // This tab has been signed in before (a sign-in is then needed "again")
   before: boolean
+  // Signing in, and it is Google's script that is waited for: it has not loaded yet
+  scriptSlow?: boolean
 }
 
 let state: SignInState = { status: 'signed-out', expiresAt: null, message: null, waiting: false, before: false }
@@ -371,9 +375,20 @@ async function signInOnce(fromClick: boolean): Promise<string> {
     const { clientId, email } = getGoogleAccess()
     if (!canSignIn()) throw new SignInProblem('Google’s sign-in only works on the hosted site.', false)
     if (!clientId) throw new SignInProblem('The OAuth client ID is missing — fill it in first.', false)
-    setState({ status: 'signing-in', message: null })
+    setState({ status: 'signing-in', message: null, scriptSlow: false })
     const number = ++signInNumber
-    const oauth2 = await loadScript()
+    // (a script that takes long is still waited for — it may yet come, and
+    // the sign-in then goes on by itself — but the page says what it waits for)
+    const slow = window.setTimeout(() => {
+      if (number === signInNumber && state.status === 'signing-in') setState({ scriptSlow: true })
+    }, SCRIPT_PATIENCE_MS)
+    let oauth2: GoogleOauth2
+    try {
+      oauth2 = await loadScript()
+    } finally {
+      window.clearTimeout(slow)
+      if (state.scriptSlow) setState({ scriptSlow: false })
+    }
     // (this one, or — it and a later one both given up — an earlier one)
     if (number <= givenUpNumber) throw new SignInProblem('Stopped.', true, true)
     return await ask(oauth2, clientId, email, fromClick)

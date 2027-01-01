@@ -135,7 +135,7 @@ async function makeHelper(browser) {
 //   gis        how the stand-in sign-in behaves to begin with
 //   noScript   Google's script can't be fetched at all
 //   scriptDelay  … or takes this long to arrive (ms)
-async function open(browser, helper, pictures, { access = {}, settings = {}, keys = {}, cloud = false, local = false, page = PAGE, gis = {}, noScript = false, scriptDelay = 0 } = {}) {
+async function open(browser, helper, pictures, { access = {}, settings = {}, keys = {}, cloud = false, local = false, page = PAGE, gis = {}, noScript = false, scriptDelay = 0, query = '' } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 950 } })
   await context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => undefined)
   const p = await context.newPage()
@@ -176,6 +176,8 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
   })
   await context.route('https://accounts.google.com/**', async (route) => {
     net.gisLoads++
+    // (Infinity: it never arrives)
+    if (scriptDelay === Infinity) return
     if (scriptDelay) await sleep(scriptDelay)
     return noScript ? route.abort() : route.fulfill({ contentType: 'text/javascript', body: FAKE_GIS })
   })
@@ -226,7 +228,7 @@ async function open(browser, helper, pictures, { access = {}, settings = {}, key
   await context.route(VERTEX + '/**', (route) => answer(route, net.vertex))
   await context.route(GEMINI + '/**', (route) => answer(route, net.gemini))
 
-  const address = local ? 'file://' + page : ORIGIN + '/'
+  const address = local ? 'file://' + page : ORIGIN + '/' + query
   await p.goto(address)
   await p.evaluate(({ settings, keys, access, ACCESS_KEY }) => {
     localStorage.clear()
@@ -591,7 +593,7 @@ const image = (call) => config(call).imageConfig || {}
     const during = await mainText(p)
     const gis = await gisState(p)
     check('three requests at a time share one sign-in', net.vertex.length === 3 && gis.calls.length === 1 && net.vertex.every((c) => bearer(c) === gis.granted[0]), `${net.vertex.length} requests, ${gis.calls.length} sign-in(s)`)
-    check('… and are listed as requests, not as keys', /Request 1: generating/.test(during) && /Request 3: generating/.test(during) && !/Key 1/.test(during), short(during.match(/Request 1[^\n]*/)?.[0] || during, 80))
+    check('… and are listed as requests, not as keys', /Request 1: (working|waiting for the answer|the answer is arriving)/.test(during) && /Request 3: (working|waiting for the answer|the answer is arriving)/.test(during) && !/Key 1/.test(during), short(during.match(/Request 1[^\n]*/)?.[0] || during, 80))
     net.held.splice(0).forEach((release) => release())
     await p.waitForFunction(() => /All 3 images are ready/.test(document.querySelector('main').innerText), null, { timeout: 30000 })
     check('no page errors', errors.length === 0, errors.join(' | '))
@@ -1409,6 +1411,191 @@ const image = (call) => config(call).imageConfig || {}
     await run(odd.p)
     check('a stored value that is neither is read as “off”: the least filtering', (await least(odd.p)) === 'yes' && same(odd.net.vertex[0].body.safetySettings, ALL_OFF))
     await close(odd.p, odd.context)
+  }
+
+  // ---- 5d. A request that gets no answer: shown as a wait, given up at its limit, sent again ----
+  const answerWait = (p, within = 'main') => p.locator(`${within} [data-answer-wait]`)
+  const stopButton = (p) => p.locator('main button', { hasText: /^Stop$/ })
+  {
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=3' })
+    net.script.push({ hold: true })
+    let before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await answerWait(p).waitFor()
+    await sleep(1300)
+    const waiting = { text: await answerWait(p).innerText(), title: await answerWait(p).getAttribute('title'), bar: await barText(p) }
+    check('a request on its way is shown as that, with how long it has been waited for and when it is given up', /waiting for the answer · 0:0[12]/.test(waiting.text) && /0 of 1 ready/.test(waiting.bar) && /after 0:03, it is sent again/.test(waiting.title || ''), `${short(waiting.bar, 100)} · ${waiting.title}`)
+    await p.waitForFunction(() => /No answer in 3 s — retrying/.test(document.querySelector('main').innerText), null, { timeout: 15000 })
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    let bar = await barText(p)
+    check('a request that gets no answer within the limit is given up and sent again, the same request — the run goes on, and the wait is not counted as a try', /All 1 image are ready/.test(bar) && /1 try/.test(bar) && net.vertex.length === 2 && same(net.vertex[0].body, net.vertex[1].body) && bearer(net.vertex[0]) === bearer(net.vertex[1]), short(bar, 100))
+
+    // Stop while it waits
+    net.held.length = 0
+    net.script.push({ hold: true })
+    before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await answerWait(p).waitFor()
+    await stopButton(p).click()
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 30000 })
+    const sent = net.vertex.length
+    await sleep(4000)
+    bar = await barText(p)
+    check('Stop ends the wait at once, as a stopped run — nothing is sent again afterwards', /Stopped/.test(bar) && !/No answer/.test(bar) && net.vertex.length === sent && sent === 3 && (await answerWait(p).count()) === 0, short(bar, 100))
+    net.script.length = 0
+
+    // An edit in the studio, and a painted one
+    await openStudio(p)
+    net.script.push({ hold: true })
+    let turn = await apply(p, 'make it warmer', { wait: false })
+    await answerWait(p, DLG).waitFor()
+    const inStudio = await answerWait(p, DLG).innerText()
+    let text = await finished(p, turn, 60000)
+    check('an edit in the studio shows the same wait, and is sent again when no answer comes', /waiting for the answer · 0:0\d/.test(inStudio) && /Done/.test(text) && net.vertex.length === sent + 2, `${inStudio} · ${short(text, 80)}`)
+    await p.locator(`${DLG} section:nth-of-type(1) button:has(img[alt="Original"])`).first().click()
+    await frame(p)
+    await paint(p, [0.3, 0.4], [0.6, 0.5])
+    net.script.push({ hold: true })
+    turn = await apply(p, 'turn it into green glass', { wait: false })
+    await answerWait(p, DLG).waitFor()
+    text = await finished(p, turn, 60000)
+    const painted = net.vertex.slice(sent + 2)
+    check('… and so is a painted edit', /Done/.test(text) && painted.length === 2 && painted.every((c) => c.body.contents[0].parts.some((part) => part.imageMetadata)), short(text, 80))
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    net.held.splice(0).forEach((release) => release())
+    await close(p, context)
+  }
+  {
+    // The wait for a sign-in is not a wait for an answer
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=2', gis: { mode: 'blocked' } })
+    await generateButton(p).click()
+    await banner(p).waitFor()
+    await sleep(5000)
+    const bar = await barText(p)
+    check('the wait for a sign-in is not under the limit: well past it, nothing was given up — the run still waits for the click', net.vertex.length === 0 && !/No answer/.test(bar) && (await banner(p).count()) === 1 && (await answerWait(p).count()) === 0, short(bar, 100))
+    await setGis(p, { mode: 'click-only' })
+    const ended = await p.evaluate(() => window.__ended)
+    await banner(p).locator('button').click()
+    await p.waitForFunction((before) => window.__ended > before, ended, { timeout: 30000 })
+    check('… and goes on with it', /All 1 image are ready/.test(await barText(p)) && net.vertex.length === 1)
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // With a Gemini API key: the same limit, on the generation and on a painted edit
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=3', access: null, keys: { 'nbr.apiKey': 'AIza-made-up-key' } })
+    net.script.push({ hold: true })
+    const before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await answerWait(p).waitFor()
+    const waiting = await answerWait(p).innerText()
+    await p.waitForFunction(() => /No answer in 3 s — retrying/.test(document.querySelector('main').innerText), null, { timeout: 15000 })
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    const bar = await barText(p)
+    check('with a Gemini API key it is the same: the wait is shown, and a request without an answer is sent again without costing a try', /waiting for the answer/.test(waiting) && /All 1 image are ready/.test(bar) && /1 try/.test(bar) && net.gemini.length === 2 && net.vertex.length === 0 && same(net.gemini[0].body, net.gemini[1].body), short(bar, 100))
+    await openStudio(p)
+    await paint(p, [0.3, 0.4], [0.6, 0.5])
+    net.script.push({ hold: true })
+    const turn = await apply(p, 'turn it into green glass', { wait: false })
+    await answerWait(p, DLG).waitFor()
+    const text = await finished(p, turn, 60000)
+    const painted = net.gemini.slice(2)
+    check('… and a painted edit likewise', /Done/.test(text) && painted.length === 2 && painted.every((c) => c.body.contents[0].parts.some((part) => part.imageMetadata)), short(text, 80))
+    await p.keyboard.press('Escape')
+    await p.waitForSelector(DLG, { state: 'detached' })
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    net.held.splice(0).forEach((release) => release())
+    await close(p, context)
+  }
+  {
+    // Nothing ever answers
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=2' })
+    net.script.push({ hold: true }, { hold: true }, { hold: true }, { hold: true })
+    const bar = await run(p)
+    check('three requests in a row without an answer: the run gives up and says what to look at — there is no fourth', /3 requests in a row ended without an answer — the last: No answer in 2 s\. Check the connection/.test(bar) && /billed/.test(bar) && /0 tries/.test(bar) && net.vertex.length === 3, short(bar, 260))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    net.held.splice(0).forEach((release) => release())
+    await close(p, context)
+  }
+  {
+    // Three requests at a time: the main line says what is waited for too
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=30', access: { lanes: 3 }, settings: { targetCount: 3 } })
+    net.script.push({ hold: true }, { hold: true }, { hold: true })
+    const before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await p.waitForFunction(() => document.querySelectorAll('main [data-answer-wait]').length === 4, null, { timeout: 15000 })
+    await sleep(1200)
+    const chips = await answerWait(p).allInnerTexts()
+    check('with several requests at a time the main line says how many answers are waited for and the longest wait — each request has its own line below', /waiting for 3 answers · longest 0:0\d/.test(chips[0]) && chips.length === 4 && chips.slice(1).every((t) => /^waiting for the answer · 0:0\d/.test(t)), chips.join(' | '))
+    net.held.splice(0).forEach((release) => release())
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    check('… and the run ends as ever once they come', /All 3 images are ready/.test(await barText(p)) && (await answerWait(p).count()) === 0, short(await barText(p), 100))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // The other makers' models are under the same limit (here: GPT Image)
+    const { p, net, errors, context } = await open(browser, helper, pictures, { query: '?answerLimit=3', access: null, keys: { 'nbr.openaiApiKey': 'sk-made-up' }, settings: { modelId: 'gpt-image-2' } })
+    const asked = []
+    await context.route('https://api.openai.com/**', (route) => {
+      const request = route.request()
+      const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, GET, OPTIONS' }
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors })
+      asked.push(request.postData())
+      // (the first is never answered)
+      if (asked.length === 1) return
+      return route.fulfill({ contentType: 'application/json', headers: cors, body: JSON.stringify({ data: [{ b64_json: pictures.answer }], output_format: 'png' }) })
+    })
+    const before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await answerWait(p).waitFor()
+    await p.waitForFunction(() => /No answer in 3 s — retrying/.test(document.querySelector('main').innerText), null, { timeout: 15000 })
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    const bar = await barText(p)
+    check('a GPT Image request that gets no answer is shown as a wait, given up at the limit and sent again too', /All 1 image are ready/.test(bar) && /1 try/.test(bar) && asked.length === 2 && asked[0] === asked[1] && net.gemini.length + net.vertex.length === 0, short(bar, 100))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // Google's sign-in script takes long to arrive
+    const { p, net, errors, context } = await open(browser, helper, pictures, { scriptDelay: 24000 })
+    const before = await p.evaluate(() => window.__ended)
+    await generateButton(p).click()
+    await banner(p).waitFor()
+    const early = short(await banner(p).innerText(), 120)
+    await p.waitForFunction(() => /sign-in script has not loaded yet/.test(document.querySelector('[data-vertex-banner]')?.innerText ?? ''), null, { timeout: 45000 })
+    const text = short(await banner(p).innerText(), 240)
+    const panel = await stateOf(p)
+    check('a sign-in script that takes long to load: after twenty seconds the banner says that it is the script that is waited for, and what to check — with no button that could do nothing', /has not loaded yet\. The run is paused until it has, and carries on by itself then — check the connection, a VPN or a content blocker/.test(text) && !/sign-in window/.test(text) && !(await banner(p).locator('button').isVisible()) && /script has not loaded yet/.test(panel.text) && net.vertex.length === 0, `${early} → ${text}`)
+    await p.waitForFunction((before) => window.__ended > before, before, { timeout: 60000 })
+    check('… and once it has loaded the run carries on by itself, as it always did', /All 1 image are ready/.test(await barText(p)) && net.vertex.length === 1 && (await banner(p).count()) === 0 && net.gisLoads === 1, short(await barText(p), 100))
+    check('no page errors', errors.length === 0, errors.join(' | '))
+    await close(p, context)
+  }
+  {
+    // The limits as they are without the address setting them
+    const limitOf = async (settings, more = {}) => {
+      const { p, net, context } = await open(browser, helper, pictures, { settings, ...more })
+      net.script.push({ hold: true })
+      const before = await p.evaluate(() => window.__ended)
+      await generateButton(p).click()
+      await answerWait(p).waitFor()
+      const title = await answerWait(p).getAttribute('title')
+      await stopButton(p).click()
+      await p.waitForFunction((before) => window.__ended > before, before, { timeout: 30000 })
+      net.held.splice(0).forEach((release) => release())
+      await close(p, context)
+      return title || ''
+    }
+    const usual = await limitOf({})
+    const large = await limitOf({ imageSize: '4K' })
+    check('the limit is five minutes — eight for a 4K picture, for which Google asks for at least five', /after 5:00, it is sent again/.test(usual) && /after 8:00, it is sent again/.test(large), `${usual} · ${large}`)
+    const key = { access: null, keys: { 'nbr.apiKey': 'AIza-made-up-key' } }
+    const usualKey = await limitOf({}, key)
+    const largeKey = await limitOf({ imageSize: '4K' }, key)
+    check('with a Gemini API key, where the page cannot watch the answer come in, the limit leaves room for its download: seven minutes, seventeen for 4K', /after 7:00, it is sent again/.test(usualKey) && /after 17:00, it is sent again/.test(largeKey), `${usualKey} · ${largeKey}`)
   }
 
   // ---- 6. What is offered, and what is missing ------------------------------------------------

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useSignIn } from '../../lib/vertexAuth'
 import type { LaneState, RunState } from '../../types'
 import { friendlyReason, isChildFilter, isPeopleFilter } from '../../lib/friendly'
 
@@ -77,6 +78,18 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
   }
 
   const singleLaneBackoff = runState.lanes.length === 1 ? runState.lanes[0] : null
+  // Requests that are on their way, the one waited for longest first
+  const onTheirWay = runState.lanes
+    .filter((lane) => lane.status === 'running' && lane.sentAt)
+    .sort((a, b) => (a.sentAt ?? 0) - (b.sentAt ?? 0))
+  // With several requests at a time, none of them on its way and one or more
+  // waiting to be sent again: the main line says so too (the first to go)
+  const allBackingOff =
+    runState.lanes.length > 1 && onTheirWay.length === 0 && runState.collected < runState.target
+      ? (runState.lanes
+          .filter((lane) => lane.status === 'backoff')
+          .sort((a, b) => (a.backoffUntil ?? 0) - (b.backoffUntil ?? 0))[0] ?? null)
+      : null
   const counters = (
     <>
       <b className="text-zinc-200">
@@ -94,6 +107,22 @@ function StatusLine({ runState, isRunning, noun }: { runState: RunState; isRunni
       <span className="text-xs text-zinc-400">
         <span className="mr-2 inline-block h-2 w-2 animate-pulse rounded-full bg-blue-400 align-middle" />
         {counters}
+        {onTheirWay.length > 0 && (
+          <>
+            <span className="mx-2 text-zinc-700">·</span>
+            {/* (with several requests at a time: the one waited for longest; each has its own line below) */}
+            <AnswerWait lane={onTheirWay[0]} others={onTheirWay.length - 1} />
+          </>
+        )}
+        {singleLaneBackoff?.status === 'running' && !singleLaneBackoff.sentAt && (
+          <Working lane={singleLaneBackoff} quiet vertex={runState.laneNoun === 'Request'} />
+        )}
+        {allBackingOff && (
+          <>
+            <span className="mx-2 text-zinc-700">·</span>
+            <BackoffText lane={allBackingOff} />
+          </>
+        )}
         {singleLaneBackoff?.status === 'backoff' ? (
           <>
             <span className="mx-2 text-zinc-700">·</span>
@@ -159,7 +188,7 @@ function LaneChip({ index, lane, noun }: { index: number; lane: LaneState; noun:
   return (
     <span className={`rounded-full border px-2.5 py-1 text-[10px] ${style}`} title={lane.lastReason ?? undefined}>
       {noun} {index + 1}:{' '}
-      {lane.status === 'running' && 'generating…'}
+      {lane.status === 'running' && (lane.sentAt ? <AnswerWait lane={lane} /> : <Working lane={lane} vertex={noun === 'Request'} />)}
       {lane.status === 'idle' && 'waiting'}
       {lane.status === 'done' && 'finished'}
       {lane.status === 'backoff' && <BackoffText lane={lane} />}
@@ -172,10 +201,65 @@ function BackoffText({ lane }: { lane: LaneState }) {
   const seconds = useCountdown(lane.backoffUntil)
   return (
     <span className="text-amber-400">
-      {lane.lastReason ?? 'Rate limited'} — retrying{seconds !== null ? ` in ${seconds}s` : '…'}
+      {lane.lastReason ?? 'Rate limited'} — retrying
+      {seconds === null ? '…' : seconds < 60 ? ` in ${seconds}s` : ` in ${clock(seconds)}`}
     </span>
   )
 }
+
+// A request on its way: how long it has been waited for — and, once that is
+// more than a minute, when it is given up and sent again (answerLimit.ts),
+// so that a long wait does not look like a page that hangs
+// `others`: how many more requests are on their way beside this one
+export function AnswerWait({ lane, others = 0 }: { lane: LaneState; others?: number }) {
+  const waited = useElapsed(lane.sentAt ?? null)
+  const what = others > 0 ? `waiting for ${others + 1} answers` : 'waiting for the answer'
+  if (waited === null) return <span>{what}…</span>
+  // (an answer that has begun to arrive is no longer waited for until a set moment)
+  if (lane.arriving) {
+    return (
+      <span data-answer-wait="arriving" title="The answer is coming in. Should it stop half-way, the request is sent again.">
+        {others > 0 ? `${what} · the first is arriving` : 'the answer is arriving'} · {clock(waited)}
+      </span>
+    )
+  }
+  const limit = lane.answerBy && lane.sentAt ? Math.round((lane.answerBy - lane.sentAt) / 1000) : null
+  return (
+    <span
+      data-answer-wait
+      title={
+        limit === null
+          ? undefined
+          : `The request is on its way. If no answer has come after ${clock(limit)}, it is sent again — that is not counted as a try.`
+      }
+    >
+      {what} · {others > 0 && 'longest '}
+      {clock(waited)}
+      {limit !== null && waited >= 60 && <span className="text-zinc-500"> (sent again at {clock(limit)} if none comes)</span>}
+    </span>
+  )
+}
+
+// A lane at a try with no request on its way: before the request (the wait
+// for a Google sign-in, say — the banner says so) or after its answer
+// `quiet`: says nothing for the first seconds (the main line, where a try
+// that is just starting is no news)
+// `vertex`: the run goes through Vertex AI — only such a run waits for a Google sign-in
+function Working({ lane, quiet = false, vertex = false }: { lane: LaneState; quiet?: boolean; vertex?: boolean }) {
+  const seconds = useElapsed(lane.since ?? null)
+  const signIn = useSignIn()
+  const long = seconds !== null && seconds >= 5
+  if (quiet && !long) return null
+  return (
+    <span data-working>
+      {quiet && <span className="mx-2 text-zinc-700">·</span>}
+      {vertex && signIn.waiting ? 'waiting for the Google sign-in' : 'working…'}
+      {long ? ` ${clock(seconds)}` : ''}
+    </span>
+  )
+}
+
+const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 
 function ProgressBar({ runState, isRunning }: { runState: RunState; isRunning: boolean }) {
   if (runState.status === 'idle') return null
@@ -196,6 +280,19 @@ function ProgressBar({ runState, isRunning }: { runState: RunState; isRunning: b
       />
     </div>
   )
+}
+
+// Whole seconds since a moment
+function useElapsed(since: number | null): number | null {
+  const [seconds, setSeconds] = useState<number | null>(null)
+  useEffect(() => {
+    if (since === null) return
+    const update = () => setSeconds(Math.max(0, Math.floor((Date.now() - since) / 1000)))
+    update()
+    const timer = setInterval(update, 250)
+    return () => clearInterval(timer)
+  }, [since])
+  return since === null ? null : seconds
 }
 
 function useCountdown(until: number | null): number | null {

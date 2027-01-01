@@ -14,6 +14,7 @@ import {
   type PaintPrepared,
   type PaintSend,
 } from './paintEdit'
+import { answerLimitMs, readText, sentWithin, type Sent } from './answerLimit'
 import { PNG_ANSWER, vertexGenerate, type SafetySetting } from './vertex'
 import PaintEditWorker from './paintEdit.worker?worker&inline'
 
@@ -244,9 +245,27 @@ interface ApiResponse {
 
 // Sends it. Failures come out the way the SDK's do, so the retry engine
 // treats them alike: the HTTP status on the error, the API's own JSON as its
-// text (see errors.ts). No time limit of its own — a picture can take
-// minutes at the high thinking level; Stop ends it.
-async function post(apiKey: string, modelId: string, body: string, signal: AbortSignal): Promise<ParsedResponse> {
+// text (see errors.ts). Under the limit every request has (answerLimit.ts):
+// a picture can take minutes at the high thinking level, and the limit
+// leaves room for that; one that gets no answer at all is sent again.
+function post(
+  apiKey: string,
+  modelId: string,
+  body: string,
+  signal: AbortSignal,
+  onSent?: (sent: Sent) => void,
+): Promise<ParsedResponse> {
+  return sentWithin(signal, answerLimitMs('picture', body.length), onSent, (limited, alive) =>
+    exchange(apiKey, modelId, body, limited, alive),
+  )
+}
+async function exchange(
+  apiKey: string,
+  modelId: string,
+  body: string,
+  signal: AbortSignal,
+  alive: () => void,
+): Promise<ParsedResponse> {
   const response = await fetch(`${API}/${modelId}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
@@ -259,7 +278,7 @@ async function post(apiKey: string, modelId: string, body: string, signal: Abort
   }
   let answer: ApiResponse
   try {
-    answer = (await response.json()) as ApiResponse
+    answer = JSON.parse(await readText(response, alive)) as ApiResponse
   } catch (err) {
     if (signal.aborted) throw err
     return { images: [], finishReason: 'STOP', text: 'the answer could not be read' }
@@ -339,18 +358,21 @@ export function makePaintCaller(
     }
     // Through Vertex AI: signed with the Google sign-in, always for a PNG
     if (request.vertex) {
-      return vertexGenerate(request.modelId, await body(send, true), signal, { enough: params.enough })
+      return vertexGenerate(request.modelId, await body(send, true), signal, {
+        enough: params.enough,
+        onSent: params.onSent,
+      })
     }
     const png = askForPng
     try {
-      return await post(params.apiKey, request.modelId, await body(send, png), signal)
+      return await post(params.apiKey, request.modelId, await body(send, png), signal, params.onSent)
     } catch (err) {
       if (!png || (err as { status?: unknown } | null)?.status !== 400) throw err
       // Refused as a broken request, with the field for a lossless answer
       // in it: that field may be why (a refused request costs nothing). Once
       // more without it — and if this goes through, never with it again. If
       // it is refused too, that refusal is the one reported.
-      const parsed = await post(params.apiKey, request.modelId, await body(send, false), signal)
+      const parsed = await post(params.apiKey, request.modelId, await body(send, false), signal, params.onSent)
       askForPng = false
       return parsed
     }
