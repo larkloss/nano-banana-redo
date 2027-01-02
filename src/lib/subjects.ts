@@ -1,6 +1,6 @@
 import type { PromptModule, PromptWorkspace } from '../types'
 import { defaultWorkspace, loadPromptWorkspace, savePromptWorkspace } from './storage'
-import { forgetStoredReferences, loadStoredReferences } from './refStore'
+import { forgetStoredReferences, loadStoredReferences, rememberStoredReferences } from './refStore'
 
 // Subjects: who the pictures are of. Each has its own prompt — the modules,
 // with their variants, and the plain prompt — and its own reference photos;
@@ -135,6 +135,8 @@ function write(name: string, value: string): void {
 
 // A subject's own entry: its name and when it was made
 export function saveSubject(subject: Subject): void {
+  // (one that was deleted while this page was open and is back keeps its photos again)
+  rememberStoredReferences(refSlot(subject.id))
   write(metaKey(subject.id), JSON.stringify({ name: subject.name, created: subject.created }))
 }
 
@@ -265,10 +267,11 @@ export function parseFileSubjects(raw: unknown): FileSubjects | undefined {
   for (const { id } of list) {
     if (id === MAIN_SUBJECT) continue
     const entry = given[id]
-    others[id] =
-      entry && entry.workspace && Array.isArray(entry.workspace.modules)
-        ? { workspace: entry.workspace, prompt: typeof entry.prompt === 'string' ? entry.prompt : '' }
-        : emptySubjectData()
+    // (a listed subject without a prompt in the file: the file says nothing
+    // about its prompt, and what the browser has of it stays)
+    if (entry && entry.workspace && Array.isArray(entry.workspace.modules)) {
+      others[id] = { workspace: entry.workspace, prompt: typeof entry.prompt === 'string' ? entry.prompt : '' }
+    }
   }
   const removed = (Array.isArray(rawRemoved) ? rawRemoved : []).filter(
     (id): id is string => isId(id) && id !== MAIN_SUBJECT && !list.some((s) => s.id === id),
@@ -308,6 +311,16 @@ export function storedSubjectsForFile(): FileSubjects | undefined {
   return subjectsForFile(list, Object.fromEntries(list.map(({ id }) => [id, loadSubjectData(id)])), removed)
 }
 
+// Every synced value that is one subject's (the first subject's are not a
+// unit: they are where they always were) — or null for any other name. The
+// cloud settles a conflict about a subject for all of them at once, so that
+// a subject is never left alive without its prompt, or the other way round.
+export function subjectValueNames(name: string): string[] | null {
+  const id = name.match(ENTRY)?.[1] ?? name.match(/^refs:generator_([a-z0-9]{1,16})$/)?.[1]
+  if (!id || id === MAIN_SUBJECT) return null
+  return [metaKey(id), workspaceKey(id)!, promptKey(id), `refs:${refSlot(id)}`]
+}
+
 // What a stored entry or photo slot of a subject is, in words (the cloud's
 // banner names what is in conflict) — or null for any other entry
 export function describeSubjectEntry(name: string): string | null {
@@ -315,15 +328,20 @@ export function describeSubjectEntry(name: string): string | null {
   const slot = name.match(/^refs:generator_([a-z0-9]{1,16})$/)
   const id = entry?.[1] ?? slot?.[1]
   if (!id) return null
-  const who = loadSubjects().find((s) => s.id === id)?.name ?? 'a deleted subject'
+  const who = loadSubjects().find((s) => s.id === id)?.name
+  if (!who) return 'a subject deleted on this device'
   return slot ? `reference photos of ${who}` : entry![2] === 'meta' ? `the subject ${who}` : `prompts of ${who}`
 }
 
 // A subject's name as a part of a file name ("Gwen Stacy" → "gwen-stacy")
 export function fileTag(name: string | undefined): string {
-  const tag = (name ?? '')
+  if (name === undefined) return 'abigail'
+  const tag = name
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
     .replace(/^-+|-+$/g, '')
-  return tag || 'abigail'
+  // (a name of signs only: not to be taken for another subject's)
+  return tag || 'subject'
 }

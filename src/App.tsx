@@ -61,6 +61,11 @@ function App() {
   useEffect(() => {
     studioOpen.current = studio.openSession !== null
   }, [studio.openSession])
+  // (a picture of the user's own counts as one of the subject the page is on)
+  const subjectName = useRef(subjects.active.name)
+  useEffect(() => {
+    subjectName.current = subjects.active.name
+  }, [subjects.active.name])
   const uploadPictures = useCallback(
     async (files: File[]) => {
       const notes: string[] = []
@@ -68,7 +73,8 @@ function App() {
       let opened = false
       for (const file of files.slice(0, MAX_UPLOADS)) {
         try {
-          const { image, note } = await uploadToImage(file)
+          const { image: uploaded, note } = await uploadToImage(file)
+          const image = { ...uploaded, subject: subjectName.current }
           addImage(image)
           // straight into the studio — unless the user is already in it
           if (!opened && !studioOpen.current) openStudio(image)

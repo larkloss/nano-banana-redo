@@ -61,6 +61,11 @@ export function forgetStoredReferences(slot: string, write = true): void {
   if (write) void saveStoredReferences(slot, [])
 }
 
+// … unless the subject is there again (brought back by a settings file, say)
+export function rememberStoredReferences(slot: string): void {
+  forgotten.delete(slot)
+}
+
 export async function saveStoredReferences(slot: string, refs: StoredReference[], notify = true): Promise<void> {
   if (forgotten.has(slot) && refs.length > 0) return
   if (notify) changeListener?.(slot, refs)

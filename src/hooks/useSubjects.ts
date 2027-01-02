@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import type { PromptWorkspace } from '../types'
 import { useWorkspaceApi } from './usePromptWorkspace'
-import { forgetStoredReferences } from '../lib/refStore'
+import { forgetStoredReferences, rememberStoredReferences } from '../lib/refStore'
 import {
   MAIN_SUBJECT,
   cleanName,
@@ -127,7 +127,7 @@ export function useSubjects() {
   // (each subject has an entry of its own, written as it is made or renamed:
   // nothing here writes over what another tab or device made)
   const select = (id: string) => {
-    if (!state.list.some((s) => s.id === id)) return
+    if (id === activeId || !state.list.some((s) => s.id === id)) return
     saveActiveSubject(id)
     setState((prev) => ({ ...prev, activeId: id }))
   }
@@ -161,6 +161,7 @@ export function useSubjects() {
     const name = cleanName(rawName)
     const subject = state.list.find((s) => s.id === id)
     if (!subject) return 'That subject is no longer there.'
+    if (name === subject.name) return null
     const problem = nameProblem(name, state.list, id)
     if (problem) return problem
     saveSubject({ ...subject, name })
@@ -178,26 +179,46 @@ export function useSubjects() {
     setState((prev) => without(prev, [id]))
   }
 
-  // Another tab of this browser made, renamed or deleted a subject: this one
-  // takes the list as it now is. (A subject that is gone is no longer written
-  // to from here; the prompts this tab holds of the others stay as they are.)
+  // (the state as it is, for what happens outside a render)
+  const latest = useRef(state)
+  useEffect(() => {
+    latest.current = state
+  }, [state])
+
+  // Another tab of this browser made, renamed or deleted a subject, or wrote
+  // one's prompt: this one takes the list as it now is, and the prompt of
+  // every subject it has no unsaved changes of its own to. (A subject that is
+  // gone is no longer written to from here.)
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.storageArea !== localStorage || !isSubjectEntry(e.key)) return
       const list = loadSubjects()
       const removed = loadRemovedSubjects()
+      // What this tab holds unchanged since it was last stored is taken anew
+      // from what is stored now; what it has unsaved changes to stays its own
+      const fresh: Record<string, SubjectData> = {}
+      for (const { id } of list) {
+        // (the first subject's prompt is where it always was, and is not re-read)
+        if (id === MAIN_SUBJECT) continue
+        rememberStoredReferences(refSlot(id))
+        const held = latest.current.data[id]
+        if (held && (stored.get(`w:${id}`) !== JSON.stringify(held.workspace) || stored.get(`p:${id}`) !== held.prompt)) {
+          continue
+        }
+        const now = loadSubjectData(id)
+        const workspace = JSON.stringify(now.workspace)
+        if (held && stored.get(`w:${id}`) === workspace && stored.get(`p:${id}`) === now.prompt) continue
+        fresh[id] = now
+        stored.set(`w:${id}`, workspace)
+        stored.set(`p:${id}`, now.prompt)
+      }
+      for (const { id } of latest.current.list) {
+        if (!list.some((now) => now.id === id)) forgetStoredReferences(refSlot(id), false)
+      }
       setState((prev) => {
         const gone = prev.list.filter((s) => !list.some((now) => now.id === s.id)).map((s) => s.id)
-        for (const id of gone) forgetStoredReferences(refSlot(id), false)
         const next = without(prev, gone)
-        const data = { ...next.data }
-        for (const { id } of list) {
-          if (data[id]) continue
-          data[id] = loadSubjectData(id)
-          stored.set(`w:${id}`, JSON.stringify(data[id].workspace))
-          stored.set(`p:${id}`, data[id].prompt)
-        }
-        return { ...next, list, data, removed }
+        return { ...next, list, data: { ...next.data, ...fresh }, removed }
       })
     }
     window.addEventListener('storage', onStorage)
@@ -215,10 +236,6 @@ export function useSubjects() {
   // always, and — from a file that knows of subjects — its subjects with
   // their prompts. A subject only this browser has is kept (its reference
   // photos are in no file), unless the file says that it was deleted.
-  const latest = useRef(state)
-  useEffect(() => {
-    latest.current = state
-  }, [state])
   const adopt = useCallback(
     (workspace: PromptWorkspace, subjects: FileSubjects | undefined) => {
       const prev = latest.current

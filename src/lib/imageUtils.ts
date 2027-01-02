@@ -395,7 +395,8 @@ export async function downloadAllAsZip(images: GeneratedImage[]): Promise<void> 
   // (named after the subject when the pictures are all of one)
   const subjects = new Set(images.map((img) => img.subject))
   const only = subjects.size === 1 ? [...subjects][0] : undefined
-  downloadBlob(blob, `${only ? fileTag(only) : subjects.size > 1 ? 'nano-banana' : 'abigail-chase'}_${Date.now()}.zip`)
+  const name = subjects.size > 1 ? 'nano-banana' : !only || only === 'Abigail' ? 'abigail-chase' : fileTag(only)
+  downloadBlob(blob, `${name}_${Date.now()}.zip`)
 }
 
 // Inline image data has a ~20MB request ceiling on Gemini, and a 4K PNG can

@@ -52,7 +52,9 @@ npm run dev
   and while the edit studio is open.
   Every subject is stored as entries of its own (there is no stored list), so two devices
   — or two tabs — that each make a subject keep both, and a deleted subject leaves a mark
-  that carries the deletion to the other devices. Subjects follow the cloud sync; the
+  that carries the deletion to the other devices. Where one device deleted a subject and
+  another changed it, the question which version wins is answered for the whole subject
+  (name, prompt and photos together). Subjects follow the cloud sync; the
   settings file carries their prompts and the deletions (no photos), and does not take
   away a subject that only the browser has. Which tab a browser is on is its own
 - **Models**: Nano Banana 3 (`gemini-nano-banana-3`, the default), Nano Banana 2.1

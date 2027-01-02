@@ -45,6 +45,8 @@ function answerCloud(cloud, route) {
   if (name === '/api/push') {
     const { changes } = request.postDataJSON()
     cloud.pushes.push(request.postData())
+    // (as the deployment: no more than 100 changes at once)
+    if (Object.keys(changes).length > 100) return json({ error: 'bad change count' }, 400)
     const conflicts = {}, missing = []
     for (const [key, change] of Object.entries(changes)) {
       if (!KEY_PATTERN.test(key) || /api.?key/i.test(key)) cloud.badNames.push(key)
@@ -534,6 +536,123 @@ const left = Object.keys(s).filter((k) => k.includes(annabethId))
   }
 
   // =========================================================================
+  // 5c. What a second review found
+  // =========================================================================
+  {
+    // Opening the deployment, and looking at the tabs, stores and sends nothing new
+    const cloud = makeCloud()
+    const { p, errors, context } = await device(browser, cloud, answer, { seed: OLD })
+    await sleep(3200)
+    await tab(p, 'Abigail').click()
+    await barButton(p, 'Rename').click()
+    await p.locator('[data-subject-form=rename] button[type=submit]').click()
+    await sleep(3200)
+    const s = await stored(p)
+    const sent = Object.keys(cloud.keys)
+    check('a browser that only opens the deployment sends no photo list and stores nothing about subjects', !sent.includes('refs:generator') && !sent.some((k) => /subject/.test(k)) && !Object.keys(s).some((k) => /subject/.test(k)) && (await p.evaluate(() => sessionStorage.getItem('nbrdevice.subject.active.v1'))) === null, `${sent.filter((k) => /refs|subject/.test(k))} / ${Object.keys(s).filter((k) => /subject/.test(k))}`)
+    // … and a device whose photo never reached the cloud keeps it when it opens after that
+    const other = await device(browser, null, answer, { seed: OLD })
+    await addPhoto(other.p, 'abigail.png', buf(gwenPng))
+    await waitPhotos(other.p, ['abigail.png'])
+    await sleep(1200)
+    await other.context.route(ORIGIN + '/api/**', (route) => answerCloud(cloud, route))
+    await other.p.reload(); await other.p.waitForSelector('[data-subjects]')
+    await waitPhotos(other.p, ['abigail.png']).catch(() => undefined)
+    await sleep(3200)
+    check('a photo that never reached the cloud is kept, and goes up, when the device opens after another one did', (await photos(other.p)).join(',') === 'abigail.png' && JSON.parse(cloud.keys['refs:generator']?.value || '[]').length === 1 && Object.keys(cloud.blobs).length === 1, `${await photos(other.p)} / ${cloud.keys['refs:generator']?.value}`)
+    check('no errors on opening', errors.length + other.errors.length === 0, [...errors, ...other.errors].join(' | '))
+    await context.close(); await other.context.close()
+  }
+  {
+    // Two tabs: the prompt written in one is what the other shows, and a form open on a subject that goes is closed
+    const one = await device(browser, null, answer, { seed: OLD })
+    const { p } = one
+    const q = await one.secondTab()
+    await newSubject(p, 'Gwen')
+    await p.locator('[data-prompt-panel] textarea').nth(1).fill('GWEN-CORE')
+    await sleep(1200)
+    await tab(q, 'Gwen').click()
+    await q.waitForFunction(() => [...document.querySelectorAll('[data-prompt-panel] textarea')].some((t) => t.value === 'GWEN-CORE'), null, { timeout: 8000 }).catch(() => undefined)
+    check('the other tab shows a subject with the prompt written since it was made', (await moduleTexts(q)).filter(Boolean).join('|') === 'GWEN-CORE', (await moduleTexts(q)).filter(Boolean).join('|'))
+    await q.locator('[data-prompt-panel] textarea').nth(2).fill('ADDED-IN-TAB-2')
+    await sleep(1200)
+    await p.reload(); await p.waitForSelector('[data-subjects]')
+    check('… so that what is written there next is added to it, not put in its place', (await moduleTexts(p)).filter(Boolean).join('|') === 'GWEN-CORE|ADDED-IN-TAB-2', (await moduleTexts(p)).filter(Boolean).join('|'))
+    await barButton(q, 'Rename').click()
+    await q.locator('[data-subject-form=rename] input').fill('Gwendolyn')
+    await barButton(p, 'Delete').click()
+    await p.locator('[role=alertdialog] button', { hasText: /^Delete Gwen$/ }).click()
+    await q.waitForFunction(() => document.querySelectorAll('[data-subjects] [role=tab]').length === 1, null, { timeout: 8000 }).catch(() => undefined)
+    const open = await q.locator('[data-subject-form]').count()
+    check('a rename form open on a subject another tab deletes is closed, and renames nothing', open === 0 && (await tabs(q)).map((x) => x.name).join(',') === 'Abigail' && !(await stored(q))['nbr.subject.main.meta.v1'], `${open} forms, ${JSON.stringify(await tabs(q))}`)
+    check('no errors in the two tabs', one.errors.length === 0, one.errors.join(' | '))
+    await one.context.close()
+  }
+  {
+    // Two devices: one deletes a subject, the other renames it — whichever answer, the subject is whole
+    const shared = makeCloud()
+    const first = await device(browser, shared, answer, { seed: OLD })
+    await newSubject(first.p, 'Gwen')
+    await first.p.locator('[data-prompt-panel] textarea').nth(1).fill('GWEN-CORE')
+    await addPhoto(first.p, 'gwen.png', buf(gwenPng))
+    await waitPhotos(first.p, ['gwen.png'])
+    await sleep(3500)
+    const second = await device(browser, shared, answer)
+    await tab(second.p, 'Gwen').click()
+    await waitPhotos(second.p, ['gwen.png'])
+    const gwen = (await tabs(second.p)).find((x) => x.name === 'Gwen').id
+    await barButton(first.p, 'Delete').click()
+    await first.p.locator('[role=alertdialog] button', { hasText: /^Delete Gwen$/ }).click()
+    await sleep(3500)
+    // (the deployment lets go of photos that no list names any more)
+    shared.blobs = {}
+    await barButton(second.p, 'Rename').click()
+    await second.p.locator('[data-subject-form=rename] input').fill('Gwen Stacy')
+    await second.p.locator('[data-subject-form=rename] button[type=submit]').click()
+    await second.p.locator('button', { hasText: /^Keep this one$/ }).click({ timeout: 15000 })
+    await sleep(4000)
+    const kept = { meta: shared.keys[`nbr.subject.${gwen}.meta.v1`]?.value, modules: shared.keys[`nbr.subject.${gwen}.promptModules.v1`]?.value || '', refs: JSON.parse(shared.keys[`refs:generator_${gwen}`]?.value || '[]') }
+    check('deleted there, renamed here, “Keep this one”: the cloud has the subject whole — name, prompt, photo', /Gwen Stacy/.test(kept.meta) && kept.modules.includes('GWEN-CORE') && kept.refs.length === 1 && Object.keys(shared.blobs).length === 1, `${kept.meta} / ${kept.modules.length} chars / ${kept.refs.length} photos / ${Object.keys(shared.blobs).length} stored`)
+    await second.p.reload(); await second.p.waitForSelector('[data-subjects]')
+    await first.p.reload(); await first.p.waitForSelector('[data-subjects]')
+    await tab(first.p, 'Gwen Stacy').click().catch(() => undefined)
+    await waitPhotos(first.p, ['gwen.png']).catch(() => undefined)
+    check('… and both devices show it so after a reload', (await activeName(second.p)) === 'Gwen Stacy' && (await photos(second.p)).join(',') === 'gwen.png' && (await moduleTexts(second.p)).filter(Boolean).join('|') === 'GWEN-CORE' && (await photos(first.p)).join(',') === 'gwen.png' && (await moduleTexts(first.p)).filter(Boolean).join('|') === 'GWEN-CORE', `${await activeName(second.p)} ${await photos(second.p)} / ${await activeName(first.p)} ${await photos(first.p)}`)
+    // The other way round: renamed there, deleted here, and the cloud's version is taken
+    await barButton(first.p, 'Rename').click()
+    await first.p.locator('[data-subject-form=rename] input').fill('Gwendolyn')
+    await first.p.locator('[data-subject-form=rename] button[type=submit]').click()
+    await sleep(3500)
+    await barButton(second.p, 'Delete').click()
+    await second.p.locator('[role=alertdialog] button', { hasText: /^Delete Gwen Stacy$/ }).click()
+    await second.p.locator('button', { hasText: /^Use the cloud version$/ }).click({ timeout: 15000 })
+    await second.p.waitForFunction(() => [...document.querySelectorAll('[data-subjects] [role=tab]')].some((t) => t.textContent.trim() === 'Gwendolyn'), null, { timeout: 15000 }).catch(() => undefined)
+    await tab(second.p, 'Gwendolyn').click().catch(() => undefined)
+    await waitPhotos(second.p, ['gwen.png']).catch(() => undefined)
+    await sleep(3500)
+    const after = { modules: shared.keys[`nbr.subject.${gwen}.promptModules.v1`]?.value || '', refs: JSON.parse(shared.keys[`refs:generator_${gwen}`]?.value || '[]') }
+    check('renamed there, deleted here, “Use the cloud version”: the subject is back whole here, and stays whole in the cloud', (await photos(second.p)).join(',') === 'gwen.png' && (await moduleTexts(second.p)).filter(Boolean).join('|') === 'GWEN-CORE' && after.modules.includes('GWEN-CORE') && after.refs.length === 1, `${await photos(second.p)} / ${(await moduleTexts(second.p)).filter(Boolean)} / cloud ${after.modules.length} chars, ${after.refs.length} photos`)
+    check('no errors, and no name the deployment would refuse', first.errors.length + second.errors.length === 0 && shared.badNames.length === 0, [...first.errors, ...second.errors, ...shared.badNames].join(' | '))
+    await first.context.close(); await second.context.close()
+  }
+  {
+    // More to send than the deployment takes at once: it goes up in parts
+    const cloud = makeCloud()
+    const many = { ...OLD }
+    for (let i = 0; i < 70; i++) {
+      const id = `b${String(i).padStart(7, '0')}`
+      many[`nbr.subject.${id}.meta.v1`] = JSON.stringify({ name: `Subject ${i}`, created: 1000 + i })
+      many[`nbr.subject.${id}.promptModules.v1`] = JSON.stringify({ mode: 'simple', modules: [] })
+    }
+    const { p, errors, context } = await device(browser, cloud, answer, { seed: many })
+    for (let i = 0; i < 40 && Object.keys(cloud.keys).filter((k) => /\.meta\.v1$/.test(k)).length < 70; i++) await sleep(500)
+    const sizes = cloud.pushes.map((body) => Object.keys(JSON.parse(body).changes).length)
+    check('a browser with more than 100 entries to send sends them in parts, and all arrive', Object.keys(cloud.keys).filter((k) => /\.meta\.v1$/.test(k)).length === 70 && Math.max(...sizes) <= 100 && (await tabs(p)).length === 71, `pushes of ${sizes.join(', ')}`)
+    check('no errors with many subjects', errors.length === 0, errors.join(' | '))
+    await context.close()
+  }
+
+  // =========================================================================
   // 6. The settings file (where the page is not the deployment)
   // =========================================================================
   {
@@ -633,6 +752,32 @@ const left = Object.keys(s).filter((k) => k.includes(annabethId))
     await p.waitForFunction(() => (sessionStorage.getItem('file') || '').includes('MARY-CORE'), null, { timeout: 8000 }).catch(() => undefined)
     f = await file()
     check('a file opened without a subject this browser has: the subject is kept, and the file gets it', (await tabs(p)).map((x) => x.name).join(',') === 'Abigail Chase,Mary' && f.subjects.list.map((x) => x.name).join(',') === 'Abigail Chase,Mary' && JSON.stringify(f).includes('MARY-CORE'), f.subjects.list.map((x) => x.name).join(','))
+    // A subject deleted here and brought back by an older copy of the file keeps the photos it is then given
+    const mary = (await tabs(p)).find((x) => x.name === 'Mary').id
+    const backup = await p.evaluate(() => sessionStorage.getItem('file'))
+    await tab(p, 'Mary').click()
+    await barButton(p, 'Delete').click()
+    await p.locator('[role=alertdialog] button', { hasText: /^Delete Mary$/ }).click()
+    await p.waitForFunction((id) => (JSON.parse(sessionStorage.getItem('file')).subjects?.removed || []).includes(id), mary, { timeout: 15000 }).catch(() => undefined)
+    await sleep(1200)
+    await p.evaluate((backup) => { const f = JSON.parse(backup); f.updatedAt = Date.now() + 60000; sessionStorage.setItem('file', JSON.stringify(f)) }, backup)
+    await panelButton('Reload from file').click()
+    await p.waitForFunction(() => document.querySelectorAll('[data-subjects] [role=tab]').length === 2, null, { timeout: 15000 }).catch(() => undefined)
+    await tab(p, 'Mary').click().catch(() => undefined)
+    await addPhoto(p, 'mary-again.png', buf(gwen2Png))
+    await waitPhotos(p, ['mary-again.png']).catch(() => undefined)
+    await sleep(1200)
+    check('a subject deleted and then brought back by an older file has its prompt, and keeps a photo given to it', (await moduleTexts(p)).filter(Boolean).join('|') === 'MARY-CORE' && (await slot(p, `generator_${mary}`)).join(',') === 'mary-again.png', `${(await moduleTexts(p)).filter(Boolean)} / ${await slot(p, `generator_${mary}`)}`)
+    // A file that lists a subject but has no prompt for it leaves the prompt the browser has
+    await p.evaluate((id) => {
+      const f = JSON.parse(sessionStorage.getItem('file'))
+      f.updatedAt = Date.now() + 90000
+      delete f.subjects.others[id]
+      sessionStorage.setItem('file', JSON.stringify(f))
+    }, mary)
+    await panelButton('Reload from file').click()
+    await sleep(2500)
+    check('a file that lists a subject without a prompt for it leaves the prompt as it is', (await moduleTexts(p)).filter(Boolean).join('|') === 'MARY-CORE' && ((await stored(p))[`nbr.subject.${mary}.promptModules.v1`] || '').includes('MARY-CORE'), (await moduleTexts(p)).filter(Boolean).join('|'))
     check('no errors with the settings file', errors.length === 0, errors.join(' | '))
     await p.context().close()
   }

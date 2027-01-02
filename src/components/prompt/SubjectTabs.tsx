@@ -12,15 +12,21 @@ interface Props {
   disabled: boolean
 }
 
-type Form = null | { kind: 'new' | 'rename'; name: string; error: string | null } | { kind: 'remove' }
+// (`about`: the subject it was opened on)
+type Form =
+  | null
+  | { kind: 'new' | 'rename'; about: string; name: string; error: string | null }
+  | { kind: 'remove'; about: string }
 
 // Who the pictures are of: one tab per subject. The prompt below — modules
 // and plain prompt — and the reference photos are those of the chosen one.
 export function SubjectTabs({ subjects, activeId, onSelect, onCreate, onRename, onRemove, disabled }: Props) {
   const [form, setForm] = useState<Form>(null)
-  // (locked — a run, an edit: a form that was open is closed, not left to act on)
-  if (disabled && form) setForm(null)
   const active = subjects.find((s) => s.id === activeId) ?? subjects[0]
+  // A form that was open is closed, not left to act on, when the bar is
+  // locked (a run, an edit) and when the page has moved to another subject
+  // (this one was deleted in another tab, say)
+  if (form && (disabled || form.about !== active.id)) setForm(null)
 
   const finish = (problem: string | null) => {
     if (disabled) return
@@ -69,7 +75,7 @@ export function SubjectTabs({ subjects, activeId, onSelect, onCreate, onRename, 
         </div>
         <button
           type="button"
-          onClick={() => setForm({ kind: 'new', name: '', error: null })}
+          onClick={() => setForm({ kind: 'new', about: active.id, name: '', error: null })}
           disabled={disabled}
           title="Another subject, with a prompt and reference photos of its own"
           className={small}
@@ -79,14 +85,14 @@ export function SubjectTabs({ subjects, activeId, onSelect, onCreate, onRename, 
         <span className="ml-auto flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setForm({ kind: 'rename', name: active.name, error: null })}
+            onClick={() => setForm({ kind: 'rename', about: active.id, name: active.name, error: null })}
             disabled={disabled}
             className={small}
           >
             Rename
           </button>
           {active.id !== MAIN_SUBJECT && (
-            <button type="button" onClick={() => setForm({ kind: 'remove' })} disabled={disabled} className={small}>
+            <button type="button" onClick={() => setForm({ kind: 'remove', about: active.id })} disabled={disabled} className={small}>
               Delete
             </button>
           )}
