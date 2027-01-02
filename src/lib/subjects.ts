@@ -1,6 +1,6 @@
 import type { PromptModule, PromptWorkspace } from '../types'
 import { defaultWorkspace, loadPromptWorkspace, savePromptWorkspace } from './storage'
-import { saveStoredReferences } from './refStore'
+import { forgetStoredReferences, loadStoredReferences } from './refStore'
 
 // Subjects: who the pictures are of. Each has its own prompt — the modules,
 // with their variants, and the plain prompt — and its own reference photos;
@@ -11,10 +11,18 @@ import { saveStoredReferences } from './refStore'
 // plain prompt in the settings, the photos in the slot "generator". So
 // nothing had to be moved, and a settings file from before still fits. The
 // others have entries of their own, named after their id.
+//
+// There is no stored list: every subject has one small entry of its own (its
+// name and when it was made), and the list is whatever entries are there. Two
+// devices — or two tabs — that each make a subject therefore never overwrite
+// one another's, and a deleted subject leaves its entry behind as a mark, so
+// that the deletion reaches the other devices and the settings file too.
 
 export interface Subject {
   id: string
   name: string
+  // When it was made (the order of the tabs; the first subject: 0)
+  created: number
 }
 
 // What a subject holds besides its photos (`prompt`: not used for the first
@@ -29,22 +37,27 @@ export interface SubjectData {
 export interface FileSubjects {
   list: Subject[]
   others: Record<string, SubjectData>
+  // Subjects that were deleted (so that the file takes them away elsewhere)
+  removed?: string[]
 }
 
 export const MAIN_SUBJECT = 'main'
 const MAIN_NAME = 'Abigail'
 export const MAX_SUBJECT_NAME = 40
 
-const LIST_KEY = 'nbr.subjects.v1'
-// Which subject this browser is on. Not "nbr.…": it does not follow the user
-// to other devices (cloud.ts mirrors those entries).
+// Which subject the page is on: this tab's own choice, and — for a tab that
+// has made none yet — the last one made in this browser. Not "nbr.…": it
+// does not follow the user to other devices (cloud.ts mirrors those entries).
 const ACTIVE_KEY = 'nbrdevice.subject.active.v1'
 
+const ENTRY = /^nbr\.subject\.([a-z0-9]{1,16})\.(meta|promptModules|prompt)\.v1$/
+const metaKey = (id: string) => `nbr.subject.${id}.meta.v1`
 const workspaceKey = (id: string) => (id === MAIN_SUBJECT ? undefined : `nbr.subject.${id}.promptModules.v1`)
 const promptKey = (id: string) => `nbr.subject.${id}.prompt.v1`
 // The reference-photo slot (refStore.ts; the cloud's names for slots take letters, digits, "_" and "-")
-export const LIST_STORAGE_KEY = LIST_KEY
 export const refSlot = (id: string) => (id === MAIN_SUBJECT ? 'generator' : `generator_${id}`)
+// Whether a change to this storage entry is one to the subjects (another tab's, say)
+export const isSubjectEntry = (name: string | null) => name !== null && ENTRY.test(name)
 
 // Ids are short and made of hex digits: they go into storage names
 export function newSubjectId(): string {
@@ -55,40 +68,74 @@ const isId = (value: unknown): value is string => typeof value === 'string' && /
 
 export const cleanName = (name: string) => name.replace(/\s+/g, ' ').trim().slice(0, MAX_SUBJECT_NAME)
 
-// A list as it may be used: known shapes only, no id twice, the first subject in it
+const inOrder = (list: Subject[]) =>
+  [...list].sort((a, b) =>
+    a.id === MAIN_SUBJECT ? -1 : b.id === MAIN_SUBJECT ? 1 : a.created - b.created || a.id.localeCompare(b.id),
+  )
+
+// A list as it may be used: known shapes only, no id twice, the first subject first
 export function normalizeSubjects(raw: unknown): Subject[] {
   const rows = Array.isArray(raw) ? raw : []
   const seen = new Set<string>()
   const list: Subject[] = []
-  for (const row of rows as { id?: unknown; name?: unknown }[]) {
-    if (!row || !isId(row.id) || seen.has(row.id)) continue
+  rows.forEach((row: { id?: unknown; name?: unknown; created?: unknown } | null, index) => {
+    if (!row || !isId(row.id) || seen.has(row.id)) return
     seen.add(row.id)
     list.push({
       id: row.id,
       name: (typeof row.name === 'string' && cleanName(row.name)) || 'Subject',
+      // (a list without times keeps the order it came in)
+      created: row.id === MAIN_SUBJECT ? 0 : typeof row.created === 'number' && row.created > 0 ? row.created : index + 1,
     })
-  }
-  if (!seen.has(MAIN_SUBJECT)) list.unshift({ id: MAIN_SUBJECT, name: MAIN_NAME })
-  return list
+  })
+  if (!seen.has(MAIN_SUBJECT)) list.push({ id: MAIN_SUBJECT, name: MAIN_NAME, created: 0 })
+  return inOrder(list)
 }
 
-export function loadSubjects(): Subject[] {
+// What the entries of the subjects say: who is there, and who was deleted
+function readEntries(): { list: Subject[]; removed: string[] } {
+  const rows: unknown[] = []
+  const removed: string[] = []
   try {
-    const parsed = JSON.parse(localStorage.getItem(LIST_KEY) ?? 'null') as {
-      subjects?: unknown
-    } | null
-    return normalizeSubjects(parsed?.subjects)
+    for (let i = 0; i < localStorage.length; i++) {
+      const match = (localStorage.key(i) ?? '').match(ENTRY)
+      if (!match || match[2] !== 'meta') continue
+      try {
+        const meta = JSON.parse(localStorage.getItem(metaKey(match[1])) ?? 'null') as {
+          name?: unknown
+          created?: unknown
+          removed?: unknown
+        } | null
+        if (!meta) continue
+        if (meta.removed) {
+          if (match[1] !== MAIN_SUBJECT) removed.push(match[1])
+        } else {
+          rows.push({ id: match[1], name: meta.name, created: meta.created })
+        }
+      } catch {
+        // (not an entry of this app's making)
+      }
+    }
   } catch {
-    return normalizeSubjects(null)
+    // (storage unavailable)
+  }
+  return { list: normalizeSubjects(rows), removed: removed.sort() }
+}
+
+export const loadSubjects = (): Subject[] => readEntries().list
+export const loadRemovedSubjects = (): string[] => readEntries().removed
+
+function write(name: string, value: string): void {
+  try {
+    localStorage.setItem(name, value)
+  } catch {
+    // storage full or unavailable — it just won't persist
   }
 }
 
-export function saveSubjects(list: Subject[]): void {
-  try {
-    localStorage.setItem(LIST_KEY, JSON.stringify({ subjects: list }))
-  } catch {
-    // storage full or unavailable — the list just won't persist
-  }
+// A subject's own entry: its name and when it was made
+export function saveSubject(subject: Subject): void {
+  write(metaKey(subject.id), JSON.stringify({ name: subject.name, created: subject.created }))
 }
 
 // Nothing but the first subject under its first name: what every browser
@@ -98,7 +145,7 @@ export const isUntouched = (list: Subject[]) =>
 
 export function loadActiveSubject(list: Subject[]): string {
   try {
-    const id = localStorage.getItem(ACTIVE_KEY)
+    const id = sessionStorage.getItem(ACTIVE_KEY) ?? localStorage.getItem(ACTIVE_KEY)
     if (id && list.some((s) => s.id === id)) return id
   } catch {
     // (storage unavailable)
@@ -108,6 +155,7 @@ export function loadActiveSubject(list: Subject[]): string {
 
 export function saveActiveSubject(id: string): void {
   try {
+    sessionStorage.setItem(ACTIVE_KEY, id)
     localStorage.setItem(ACTIVE_KEY, id)
   } catch {
     // (storage unavailable)
@@ -131,24 +179,44 @@ export function saveSubjectWorkspace(id: string, workspace: PromptWorkspace): vo
 }
 
 export function saveSubjectPrompt(id: string, prompt: string): void {
-  if (id === MAIN_SUBJECT) return
-  try {
-    localStorage.setItem(promptKey(id), prompt)
-  } catch {
-    // (storage full or unavailable)
-  }
+  if (id !== MAIN_SUBJECT) write(promptKey(id), prompt)
 }
 
-// Takes a subject's entries away — and its reference photos
+// The mark that a subject was deleted (all there is to do for one that this
+// browser never had)
+export function markSubjectRemoved(id: string): void {
+  if (id !== MAIN_SUBJECT) write(metaKey(id), JSON.stringify({ removed: Date.now() }))
+}
+
+// Takes a subject away — its prompt and its reference photos — and leaves the
+// mark that it was deleted
 export function forgetSubject(id: string): void {
   if (id === MAIN_SUBJECT) return
+  markSubjectRemoved(id)
   try {
     localStorage.removeItem(workspaceKey(id)!)
     localStorage.removeItem(promptKey(id))
   } catch {
     // (storage unavailable)
   }
-  void saveStoredReferences(refSlot(id), [])
+  forgetStoredReferences(refSlot(id))
+}
+
+// A subject deleted elsewhere (another device, through the cloud; a settings
+// file) may still have a prompt or photos here: they go as well. Run once,
+// when the page opens.
+export function tidyRemovedSubjects(): void {
+  for (const id of loadRemovedSubjects()) {
+    try {
+      if (localStorage.getItem(workspaceKey(id)!) !== null) localStorage.removeItem(workspaceKey(id)!)
+      if (localStorage.getItem(promptKey(id)) !== null) localStorage.removeItem(promptKey(id))
+    } catch {
+      // (storage unavailable)
+    }
+    void loadStoredReferences(refSlot(id)).then((refs) => {
+      if (refs.length > 0) forgetStoredReferences(refSlot(id))
+    })
+  }
 }
 
 // A prompt to start a new subject from: the same modules and variants, as
@@ -161,39 +229,35 @@ export function copyWorkspace(workspace: PromptWorkspace): PromptWorkspace {
       return {
         ...module,
         id: crypto.randomUUID(),
-        variants: module.variants.map((variant) => ({
-          ...variant,
-          id: ids.get(variant.id)!,
-        })),
+        variants: module.variants.map((variant) => ({ ...variant, id: ids.get(variant.id)! })),
         activeVariantId: module.activeVariantId ? (ids.get(module.activeVariantId) ?? null) : null,
       }
     }),
   }
 }
 
-export const emptySubjectData = (): SubjectData => ({
-  workspace: defaultWorkspace(),
-  prompt: '',
-})
+export const emptySubjectData = (): SubjectData => ({ workspace: defaultWorkspace(), prompt: '' })
 
 // --- for the settings file and the cloud's import ------------------------
 
 // The subjects as a file carries them — or nothing, while there is only the
-// first one under its first name (the file is then what it always was)
-export function subjectsForFile(list: Subject[], data: Record<string, SubjectData>): FileSubjects | undefined {
-  if (isUntouched(list)) return undefined
+// first one under its first name and none was ever deleted (the file is then
+// what it always was)
+export function subjectsForFile(
+  list: Subject[],
+  data: Record<string, SubjectData>,
+  removed: string[],
+): FileSubjects | undefined {
+  if (isUntouched(list) && removed.length === 0) return undefined
   const others: Record<string, SubjectData> = {}
   for (const { id } of list) if (id !== MAIN_SUBJECT && data[id]) others[id] = data[id]
-  return { list, others }
+  return { list, others, ...(removed.length > 0 ? { removed } : {}) }
 }
 
 // … read from a file: anything not in the known shape is left out
 export function parseFileSubjects(raw: unknown): FileSubjects | undefined {
   if (!raw || typeof raw !== 'object') return undefined
-  const { list: rawList, others: rawOthers } = raw as {
-    list?: unknown
-    others?: unknown
-  }
+  const { list: rawList, others: rawOthers, removed: rawRemoved } = raw as Record<string, unknown>
   if (!Array.isArray(rawList)) return undefined
   const list = normalizeSubjects(rawList)
   const given = rawOthers && typeof rawOthers === 'object' ? (rawOthers as Record<string, Partial<SubjectData>>) : {}
@@ -203,47 +267,63 @@ export function parseFileSubjects(raw: unknown): FileSubjects | undefined {
     const entry = given[id]
     others[id] =
       entry && entry.workspace && Array.isArray(entry.workspace.modules)
-        ? {
-            workspace: entry.workspace,
-            prompt: typeof entry.prompt === 'string' ? entry.prompt : '',
-          }
+        ? { workspace: entry.workspace, prompt: typeof entry.prompt === 'string' ? entry.prompt : '' }
         : emptySubjectData()
   }
-  return { list, others }
+  const removed = (Array.isArray(rawRemoved) ? rawRemoved : []).filter(
+    (id): id is string => isId(id) && id !== MAIN_SUBJECT && !list.some((s) => s.id === id),
+  )
+  return { list, others, ...(removed.length > 0 ? { removed } : {}) }
 }
 
-// A file's list with, after it, the subjects only this browser has
-export function mergeSubjectLists(fromFile: Subject[], here: Subject[]): Subject[] {
-  return [...fromFile, ...here.filter((s) => !fromFile.some((f) => f.id === s.id))]
+// A file's subjects with, after them, the ones only this browser has (their
+// reference photos are in no file, so a file does not take them away —
+// unless it says that they were deleted)
+export function mergeSubjectLists(file: FileSubjects, here: Subject[]): Subject[] {
+  const gone = new Set(file.removed ?? [])
+  return inOrder([...file.list, ...here.filter((s) => !gone.has(s.id) && !file.list.some((f) => f.id === s.id))])
 }
 
 // … and as the storage entries the app itself writes (the cloud's import)
 export function subjectStorageValues(subjects: FileSubjects): Record<string, string> {
-  const list = mergeSubjectLists(subjects.list, loadSubjects())
-  const values: Record<string, string> = {
-    [LIST_KEY]: JSON.stringify({ subjects: list }),
+  const values: Record<string, string> = {}
+  for (const subject of subjects.list) {
+    // (the first subject has an entry only once it was renamed)
+    if (subject.id !== MAIN_SUBJECT || subject.name !== MAIN_NAME || loadSubjects()[0].name !== MAIN_NAME) {
+      values[metaKey(subject.id)] = JSON.stringify({ name: subject.name, created: subject.created })
+    }
   }
   for (const [id, data] of Object.entries(subjects.others)) {
     values[workspaceKey(id)!] = JSON.stringify(data.workspace)
     values[promptKey(id)] = data.prompt
   }
+  // (what is left of a deleted one here is cleared the next time the page opens)
+  for (const id of subjects.removed ?? []) values[metaKey(id)] = JSON.stringify({ removed: Date.now() })
   return values
 }
 
 // Everything stored about the subjects, for a backup file
 export function storedSubjectsForFile(): FileSubjects | undefined {
-  const list = loadSubjects()
-  return subjectsForFile(list, Object.fromEntries(list.map(({ id }) => [id, loadSubjectData(id)])))
+  const { list, removed } = readEntries()
+  return subjectsForFile(list, Object.fromEntries(list.map(({ id }) => [id, loadSubjectData(id)])), removed)
 }
 
 // What a stored entry or photo slot of a subject is, in words (the cloud's
 // banner names what is in conflict) — or null for any other entry
 export function describeSubjectEntry(name: string): string | null {
-  if (name === LIST_KEY) return 'the list of subjects'
-  const match =
-    name.match(/^nbr\.subject\.([a-z0-9]+)\.(promptModules|prompt)\.v1$/) ??
-    name.match(/^refs:generator_([a-z0-9]+)()$/)
-  if (!match) return null
-  const who = loadSubjects().find((s) => s.id === match[1])?.name ?? 'a deleted subject'
-  return `${match[2] ? 'prompts' : 'reference photos'} of ${who}`
+  const entry = name.match(ENTRY)
+  const slot = name.match(/^refs:generator_([a-z0-9]{1,16})$/)
+  const id = entry?.[1] ?? slot?.[1]
+  if (!id) return null
+  const who = loadSubjects().find((s) => s.id === id)?.name ?? 'a deleted subject'
+  return slot ? `reference photos of ${who}` : entry![2] === 'meta' ? `the subject ${who}` : `prompts of ${who}`
+}
+
+// A subject's name as a part of a file name ("Gwen Stacy" → "gwen-stacy")
+export function fileTag(name: string | undefined): string {
+  const tag = (name ?? '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+  return tag || 'abigail'
 }

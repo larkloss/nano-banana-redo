@@ -47,10 +47,14 @@ npm run dev
   empty or with a copy of the current subject's prompt (reference photos are never
   copied); a subject can be renamed, and any but the first deleted (its prompt and photos
   go with it; pictures already made stay). What the app held before there were subjects is
-  the first one, "Abigail". Model, sizes, keys and the gallery are shared. Subjects follow
-  the cloud sync and the prompts travel in the settings file (which carries no photos and
-  never takes away a subject that only the browser has); which tab a browser is on is its
-  own
+  the first one, "Abigail". Model, sizes, keys and the gallery are shared; a picture is
+  saved under the name of the subject it was made for. The tabs are locked during a run
+  and while the edit studio is open.
+  Every subject is stored as entries of its own (there is no stored list), so two devices
+  — or two tabs — that each make a subject keep both, and a deleted subject leaves a mark
+  that carries the deletion to the other devices. Subjects follow the cloud sync; the
+  settings file carries their prompts and the deletions (no photos), and does not take
+  away a subject that only the browser has. Which tab a browser is on is its own
 - **Models**: Nano Banana 3 (`gemini-nano-banana-3`, the default), Nano Banana 2.1
   (`gemini-nano-banana-2.1`), Nano Banana Pro (`gemini-3-pro-image-preview`)
 - **System instructions**: optional AI Studio-style instruction box below the model
@@ -71,10 +75,13 @@ npm run dev
   going. Note: Gemini rate limits are per Google Cloud *project*, so the two keys must come
   from different projects to actually double throughput
 - **Gallery**: lightbox view, per-image download, download-all as zip
-- **Edit studio's model**: the studio starts on Nano Banana 3 whatever the main page
-  draws with (at the thinking level of the settings — High unless another was picked); only
-  where Nano Banana 3 cannot be asked from the browser (no Google key and no Vertex AI set
-  up) does it start on the main page's model. The menu in the studio switches it per chain
+- **Edit studio's model**: the studio starts on Nano Banana 3 at the High thinking level,
+  whatever the main page draws with and thinks at. The thinking level is the studio's own
+  choice (remembered once changed there); the model menu switches the model for the chain,
+  and a chain opened again goes on with the model of its last edit. Only where Nano Banana 3
+  cannot be asked from the browser (no Google key and no Vertex AI set up) does the studio
+  start on the main page's model. "+ <subject>'s reference photos" sends the photos of the
+  subject the main page is on; an edit tried again sends the ones it was first sent with
 - **Paint area** (edit studio, Nano Banana 3): brush over what should change and say what to
   do there; only the painted area is taken from the model's answer, the rest of the picture
   stays the original, pixel for pixel

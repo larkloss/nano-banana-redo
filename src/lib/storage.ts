@@ -1,4 +1,4 @@
-import type { PromptModule, PromptWorkspace, Provider, Settings, VideoSettings } from '../types'
+import type { PromptModule, PromptWorkspace, Provider, Settings, ThinkingChoice, VideoSettings } from '../types'
 import { MODELS, getModel } from './models'
 import { VEO_MODELS } from './veoModels'
 
@@ -280,6 +280,10 @@ export interface StudioPrefs {
   findObject: boolean
   // '' = the default model
   locatorModel: string
+  // How hard the model thinks before an edit (the models that have the
+  // choice). The studio's own: High unless another is picked there, whatever
+  // the main page generates at.
+  thinking: ThinkingChoice
 }
 
 export function loadStudioPrefs(): StudioPrefs {
@@ -288,9 +292,10 @@ export function loadStudioPrefs(): StudioPrefs {
     return {
       findObject: raw.findObject === true,
       locatorModel: typeof raw.locatorModel === 'string' ? raw.locatorModel.trim().slice(0, 80) : '',
+      thinking: raw.thinking === 'minimal' || raw.thinking === 'medium' ? raw.thinking : 'high',
     }
   } catch {
-    return { findObject: false, locatorModel: '' }
+    return { findObject: false, locatorModel: '', thinking: 'high' }
   }
 }
 

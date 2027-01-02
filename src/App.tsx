@@ -231,7 +231,9 @@ function App() {
           onCreate={(name, copy) => subjects.create(name, copy, settings.prompt)}
           onRename={subjects.rename}
           onRemove={subjects.remove}
-          disabled={isRunning}
+          // (not in the middle of a run, nor under the edit studio — which
+          // sends the reference photos of the subject the page is on)
+          disabled={isRunning || studio.isRunning || studio.openSession !== null}
         />
         <PromptPanel
           // (a subject's boxes are its own: nothing typed for one is shown for another)
@@ -261,6 +263,7 @@ function App() {
               { ...settings, prompt: effectivePrompt },
               references.slice(0, maxReferences),
               viaVertex,
+              subjects.active.name,
             )
           }
           onStop={stop}
@@ -280,8 +283,8 @@ function App() {
           key={studio.openSession.id}
           session={studio.openSession}
           settings={settings}
-          onUpdateSettings={update}
           referenceCount={references.length}
+          referenceOwner={subjects.active.name}
           runState={studio.runState}
           isRunning={studio.isRunning}
           runningTurn={studio.runningTurn}

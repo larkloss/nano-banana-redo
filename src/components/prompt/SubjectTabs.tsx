@@ -18,14 +18,17 @@ type Form = null | { kind: 'new' | 'rename'; name: string; error: string | null 
 // and plain prompt — and the reference photos are those of the chosen one.
 export function SubjectTabs({ subjects, activeId, onSelect, onCreate, onRename, onRemove, disabled }: Props) {
   const [form, setForm] = useState<Form>(null)
+  // (locked — a run, an edit: a form that was open is closed, not left to act on)
+  if (disabled && form) setForm(null)
   const active = subjects.find((s) => s.id === activeId) ?? subjects[0]
 
   const finish = (problem: string | null) => {
+    if (disabled) return
     if (problem === null) setForm(null)
     else if (form && form.kind !== 'remove') setForm({ ...form, error: problem })
   }
   const submit = (copy = false) => {
-    if (!form || form.kind === 'remove') return
+    if (disabled || !form || form.kind === 'remove') return
     finish(form.kind === 'new' ? onCreate(form.name, copy) : onRename(active.id, form.name))
   }
 
@@ -162,7 +165,7 @@ export function SubjectTabs({ subjects, activeId, onSelect, onCreate, onRename, 
             type="button"
             onClick={() => {
               setForm(null)
-              onRemove(active.id)
+              if (!disabled) onRemove(active.id)
             }}
             className="rounded-full bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500"
           >

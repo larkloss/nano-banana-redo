@@ -5,6 +5,9 @@ import { base64ToBlob } from '../lib/imageUtils'
 
 interface Held {
   slot: string
+  // One per visit to a slot: what a visit started (a photo still being
+  // read, say) is not applied to a later one
+  visit: object
   refs: ReferenceImage[]
   // No writes until the slot's stored photos have been read — otherwise the
   // empty list it starts with would wipe what is stored
@@ -17,9 +20,9 @@ interface Held {
 // photos of the slot that is left are written before those of the new one
 // are read, and nothing of the one is ever written under the other.
 export function usePersistedReferences(slot: string): [ReferenceImage[], (refs: ReferenceImage[]) => void] {
-  const [held, setHeld] = useState<Held>({ slot, refs: [], loaded: false })
+  const [held, setHeld] = useState<Held>(() => ({ slot, visit: {}, refs: [], loaded: false }))
   // (another slot: start over, in the same render)
-  if (held.slot !== slot) setHeld({ slot, refs: [], loaded: false })
+  if (held.slot !== slot) setHeld({ slot, visit: {}, refs: [], loaded: false })
   const references = held.slot === slot ? held.refs : NONE
 
   // A change that is waiting to be written, with the slot it belongs to
@@ -50,7 +53,7 @@ export function usePersistedReferences(slot: string): [ReferenceImage[], (refs: 
         // If the user already added references before the load resolved, theirs win
         if (prev.refs.length > 0 || stored.length === 0) return { ...prev, loaded: true }
         return {
-          slot,
+          ...prev,
           loaded: true,
           refs: stored.map((s) => ({
             id: typeof s.id === 'string' ? s.id : crypto.randomUUID(),
@@ -95,9 +98,10 @@ export function usePersistedReferences(slot: string): [ReferenceImage[], (refs: 
     }
   }, [held])
 
+  const { visit } = held
   const setReferences = useCallback(
-    (refs: ReferenceImage[]) => setHeld((prev) => (prev.slot === slot ? { ...prev, refs } : prev)),
-    [slot],
+    (refs: ReferenceImage[]) => setHeld((prev) => (prev.visit === visit ? { ...prev, refs } : prev)),
+    [visit],
   )
   return [references, setReferences]
 }

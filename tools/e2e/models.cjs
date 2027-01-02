@@ -78,8 +78,8 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
     const parts = edit.body?.contents?.[0]?.parts || []
     check('an edit goes to it, with the picture attached', requests.length === 2 && edit.model === NEWEST && parts.some((part) => part.inlineData), `${requests.length} requests, ${edit.model}`)
 
-    // The thinking level is the user's choice on this model, in the studio
-    // and on the main page alike (one setting)
+    // The thinking level is the user's choice on this model: the studio has
+    // its own (High until another is picked there), the main page its own
     const thinking = p.locator('[role=dialog] #studio-thinking')
     const levels = await thinking.locator('option').evaluateAll((all) => all.map((o) => o.value))
     check('the studio offers the three thinking levels, on "high" to begin with', levels.join(',') === 'minimal,medium,high' && (await thinking.inputValue()) === 'high', levels.join(','))
@@ -94,10 +94,9 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
     await p.keyboard.press('Escape')
     await p.waitForSelector('[role=dialog]', { state: 'detached' })
     const chip = (label) => p.locator('aside button, button').filter({ hasText: new RegExp(`^${label}$`) }).first()
-    // (settings are written half a second after they were last touched)
-    await p.waitForFunction(() => /"thinkingLevel":"medium"/.test(localStorage.getItem('nbr.settings.v1')), null, { timeout: 5000 }).catch(() => undefined)
-    const shown = { chip: await chip('Medium').getAttribute('class'), stored: await p.evaluate(() => localStorage.getItem('nbr.settings.v1')) }
-    check('the main page shows the same choice, and it is remembered', /border-blue-500/.test(shown.chip) && /"thinkingLevel":"medium"/.test(shown.stored), (shown.stored.match(/"thinkingLevel":"[a-z]*"/) || ['not stored'])[0])
+    await p.waitForTimeout(800)
+    const shown = { chip: await chip('High').getAttribute('class'), stored: await p.evaluate(() => localStorage.getItem('nbr.settings.v1')), studio: await p.evaluate(() => localStorage.getItem('nbr.studio.v1')) }
+    check('the studio’s choice is remembered as the studio’s; the main page stays on its own', /border-blue-500/.test(shown.chip) && /"thinkingLevel":"high"/.test(shown.stored) && /"thinking":"medium"/.test(shown.studio), `${(shown.stored.match(/"thinkingLevel":"[a-z]*"/) || ['not stored'])[0]} · ${shown.studio}`)
     await chip('Minimal').click()
     await generate(p, 4)
     const third = requests[requests.length - 1] || {}
@@ -107,7 +106,8 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
   }
   {
     // Someone who had picked the model before it: their choice stays
-    const { p, requests } = await open(browser, picture, { modelId: BEFORE })
+    // (… and had the main page's thinking level on Minimal)
+    const { p, requests } = await open(browser, picture, { modelId: BEFORE, thinkingLevel: 'minimal' })
     check('a saved choice of the earlier model is kept', (await menu(p).inputValue()) === BEFORE)
     check('which has no thinking choice on the main page', (await p.locator('button').filter({ hasText: /^Minimal$/ }).count()) === 0)
     await generate(p, 1)
@@ -115,7 +115,7 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
     // The edit studio starts on the newest model all the same, at "high"
     await p.locator('button:has-text("✏️ Edit")').first().click()
     await p.waitForSelector('[role=dialog] svg')
-    check('the edit studio starts on the newest model, whatever the main page draws with', (await p.locator('[role=dialog] #studio-model').inputValue()) === NEWEST && (await p.locator('[role=dialog] #studio-thinking').inputValue()) === 'high', await p.locator('[role=dialog] #studio-model').inputValue())
+    check('the edit studio starts on the newest model at "high", whatever the main page draws with and thinks at', (await p.locator('[role=dialog] #studio-model').inputValue()) === NEWEST && (await p.locator('[role=dialog] #studio-thinking').inputValue()) === 'high', await p.locator('[role=dialog] #studio-model').inputValue())
     await p.locator('[role=dialog] textarea').last().fill('make it warmer')
     await p.click('[role=dialog] button:has-text("Apply edit")')
     await p.waitForFunction(() => /Done in|Done on|Gave up|went wrong|Stopped/.test(document.querySelector('[role=dialog]').innerText), null, { timeout: 60000 })
@@ -124,9 +124,26 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
     await p.keyboard.press('Escape')
     await p.waitForSelector('[role=dialog]', { state: 'detached' })
     check('the main page stays on the model it was on', (await menu(p).inputValue()) === BEFORE)
+    // A chain that was edited with another model goes on with that one
+    await p.locator('button:has-text("✏️ Edit")').first().click()
+    await p.waitForSelector('[role=dialog] svg')
+    check('a chain opened again is on the model of its last edit', (await p.locator('[role=dialog] #studio-model').inputValue()) === NEWEST)
+    await p.locator('[role=dialog] #studio-model').selectOption(BEFORE)
+    await p.locator('[role=dialog] textarea').last().fill('a little brighter')
+    await p.click('[role=dialog] button:has-text("Apply edit")')
+    await p.waitForFunction((n) => (document.querySelector('[role=dialog]').innerText.match(/Done in|Done on/g) || []).length >= n, 2, { timeout: 60000 })
+    await p.keyboard.press('Escape')
+    await p.waitForSelector('[role=dialog]', { state: 'detached' })
+    await p.locator('button:has-text("✏️ Edit")').first().click()
+    await p.waitForSelector('[role=dialog] svg')
+    check('… also when that was another model than the newest', (await p.locator('[role=dialog] #studio-model').inputValue()) === BEFORE && requests[requests.length - 1]?.model === BEFORE, await p.locator('[role=dialog] #studio-model').inputValue())
+    await p.keyboard.press('Escape')
+    await p.waitForSelector('[role=dialog]', { state: 'detached' })
     await menu(p).selectOption(NEWEST)
-    await generate(p, 3)
-    check('picking the newest model in the menu switches to it', requests[2]?.model === NEWEST, String(requests[2]?.model))
+    const made = requests.length
+    await p.click('button:has-text("Generate 1 image")')
+    await p.waitForFunction((n) => document.querySelectorAll('main img[alt^="Generated"]').length > n, await p.locator('main img[alt^="Generated"]').count(), { timeout: 60000 })
+    check('picking the newest model in the menu switches to it, at the main page’s own thinking level', requests[made]?.model === NEWEST && requests[made]?.body?.generationConfig?.thinkingConfig?.thinkingLevel === 'MINIMAL', `${requests[made]?.model} ${JSON.stringify(requests[made]?.body?.generationConfig?.thinkingConfig)}`)
     await p.close()
   }
   {

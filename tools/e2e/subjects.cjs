@@ -79,11 +79,12 @@ async function device(browser, cloud, picture, { seed = null, init = null } = {}
   const errors = []
   p.on('pageerror', (e) => errors.push(e.message))
   const requests = []
-  const gate = { hold: null }
+  const gate = { hold: null, refuse: false }
   await context.route('https://generativelanguage.googleapis.com/**', async (route) => {
     const url = route.request().url()
     requests.push({ model: (url.match(/models\/([^:/?]+)/) || [])[1], body: route.request().postDataJSON() })
     if (gate.hold) await gate.hold
+    if (gate.refuse) return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: { code: 400, message: 'refused for the test', status: 'INVALID_ARGUMENT' } }) })
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/png', data: picture } }] }, finishReason: 'STOP' }] }) })
   })
   const html = fs.readFileSync(PAGE)
@@ -101,7 +102,15 @@ async function device(browser, cloud, picture, { seed = null, init = null } = {}
     await p.reload()
   }
   await p.waitForSelector('[data-subjects]')
-  return { p, context, requests, errors, gate }
+  // Another tab of the same browser
+  const secondTab = async () => {
+    const q = await context.newPage()
+    q.on('pageerror', (e) => errors.push(e.message))
+    await q.goto(ORIGIN + '/')
+    await q.waitForSelector('[data-subjects]')
+    return q
+  }
+  return { p, context, requests, errors, gate, secondTab }
 }
 
 // --- reading the page ------------------------------------------------------
@@ -241,8 +250,8 @@ const settled = async (cloud) => {
     const s = await stored(p)
     check('what was typed just before switching is stored for the subject it was typed for', (s[`nbr.subject.${gwenId}.promptModules.v1`] || '').includes('GWEN-HAIR') && !s['nbr.promptModules.v1'].includes('GWEN'), '')
     check('Gwen’s plain prompt is stored as hers; the first subject’s stays in the settings', s[`nbr.subject.${gwenId}.prompt.v1`] === 'gwen plain prompt' && JSON.parse(s['nbr.settings.v1']).prompt === 'abigail plain prompt', s[`nbr.subject.${gwenId}.prompt.v1`])
-    const list = JSON.parse(s['nbr.subjects.v1'] || '{}').subjects || []
-    check('the list of subjects is stored once there are two', list.map((x) => `${x.id}:${x.name}`).join(',') === `main:Abigail,${gwenId}:Gwen`, JSON.stringify(list))
+    const meta = JSON.parse(s[`nbr.subject.${gwenId}.meta.v1`] || '{}')
+    check('each subject has an entry of its own (no list that one device could write over another’s)', meta.name === 'Gwen' && meta.created > 0 && !Object.keys(s).some((k) => /subjects/.test(k)) && !s['nbr.subject.main.meta.v1'], JSON.stringify(meta))
   }
 
   // =========================================================================
@@ -286,7 +295,7 @@ const settled = async (cloud) => {
     check('after a reload the page is on the subject it was on, with everything of hers', (await activeName(p)) === 'Gwen' && (await moduleTexts(p)).filter(Boolean).join('|') === 'GWEN-CORE|GWEN-HAIR', (await moduleTexts(p)).filter(Boolean).join('|'))
     await sleep(3200)
     const names = Object.keys(cloud.keys)
-    const want = ['nbr.subjects.v1', `nbr.subject.${gwenId}.promptModules.v1`, `nbr.subject.${gwenId}.prompt.v1`, 'refs:generator', `refs:generator_${gwenId}`, 'nbr.promptModules.v1', 'nbr.settings.v1']
+    const want = [`nbr.subject.${gwenId}.meta.v1`, `nbr.subject.${gwenId}.promptModules.v1`, `nbr.subject.${gwenId}.prompt.v1`, 'refs:generator', `refs:generator_${gwenId}`, 'nbr.promptModules.v1', 'nbr.settings.v1']
     check('the cloud sync holds the list, each subject’s prompt and each subject’s photos', want.every((n) => cloud.keys[n] && cloud.keys[n].value !== null), want.filter((n) => !cloud.keys[n]).join(','))
     check('… under names the server takes', cloud.badNames.length === 0, cloud.badNames.join(','))
     const hers = JSON.parse(cloud.keys[`refs:generator_${gwenId}`]?.value || '[]')
@@ -376,14 +385,152 @@ const settled = async (cloud) => {
     check('deleted: the subject is gone and the page is on the first one', t.map((x) => x.name).join(',') === 'Abigail,Gwen Stacy,Mary' && (await activeName(p)) === 'Abigail', JSON.stringify(t))
     await sleep(3200)
     s = await stored(p)
-    check('its prompt and photos are gone from this browser; the others’ are not', !Object.keys(s).some((k) => k.includes(annabethId)) && (await slot(p, `generator_${annabethId}`)).length === 0 && (await slot(p, `generator_${gwenId}`)).length === 2 && (await slot(p, 'generator')).join(',') === 'abigail.png' && Boolean(s[`nbr.subject.${maryId}.promptModules.v1`]))
+const left = Object.keys(s).filter((k) => k.includes(annabethId))
+    check('its prompt and photos are gone from this browser (a mark that it was deleted stays); the others’ are not', left.join(',') === `nbr.subject.${annabethId}.meta.v1` && Boolean(JSON.parse(s[left[0]]).removed) && (await slot(p, `generator_${annabethId}`)).length === 0 && (await slot(p, `generator_${gwenId}`)).length === 2 && (await slot(p, 'generator')).join(',') === 'abigail.png' && Boolean(s[`nbr.subject.${maryId}.promptModules.v1`]))
     const gone = [`nbr.subject.${annabethId}.promptModules.v1`, `nbr.subject.${annabethId}.prompt.v1`].every((n) => !cloud.keys[n] || cloud.keys[n].value === null) && ['[]', null, undefined].includes(cloud.keys[`refs:generator_${annabethId}`]?.value)
-    const listed = JSON.parse(cloud.keys['nbr.subjects.v1'].value).subjects.map((x) => x.name).join(',')
-    check('… and from the cloud', gone && listed === 'Abigail,Gwen Stacy,Mary', listed)
+    const marked = JSON.parse(cloud.keys[`nbr.subject.${annabethId}.meta.v1`]?.value || '{}')
+    check('… and from the cloud, which has the mark', gone && Boolean(marked.removed), JSON.stringify(marked))
     check('the first subject still has no Delete', (await barButton(p, 'Delete').count()) === 0)
     check('no errors on the first device', a.errors.length === 0, a.errors.join(' | '))
     check('the server was given no name it refuses', cloud.badNames.length === 0, cloud.badNames.join(','))
     await a.context.close()
+  }
+
+  // =========================================================================
+  // 5b. Two tabs of one browser; two devices at once; the edit studio
+  // =========================================================================
+  {
+    const one = await device(browser, null, answer, { seed: OLD })
+    const { p } = one
+    const q = await one.secondTab()
+    await newSubject(p, 'Gwen')
+    await p.locator('[data-prompt-panel] textarea').nth(1).fill('GWEN-CORE')
+    await addPhoto(p, 'gwen.png', buf(gwenPng))
+    await waitPhotos(p, ['gwen.png'])
+    await q.waitForFunction(() => document.querySelectorAll('[data-subjects] [role=tab]').length === 2, null, { timeout: 10000 }).catch(() => undefined)
+    check('a subject made in one tab shows in the other tab, which stays where it was', (await tabs(q)).map((x) => x.name).join(',') === 'Abigail,Gwen' && (await activeName(q)) === 'Abigail', JSON.stringify(await tabs(q)))
+    await newSubject(q, 'Peter')
+    await q.locator('[data-subjects] button', { hasText: /^Rename$/ }).click()
+    await q.locator('[data-subject-form=rename] input').fill('Peter Parker')
+    await q.locator('[data-subject-form=rename] button', { hasText: 'Rename' }).click()
+    await p.waitForFunction(() => document.querySelectorAll('[data-subjects] [role=tab]').length === 3, null, { timeout: 10000 }).catch(() => undefined)
+    await sleep(900)
+    check('a subject made (and renamed) in the second tab does not take the first tab’s away', (await tabs(p)).map((x) => x.name).join(',') === 'Abigail,Gwen,Peter Parker' && (await activeName(p)) === 'Gwen' && (await tabs(q)).map((x) => x.name).join(',') === 'Abigail,Gwen,Peter Parker', JSON.stringify(await tabs(p)))
+    await p.reload()
+    await p.waitForSelector('[data-subjects]')
+    await waitPhotos(p, ['gwen.png'])
+    check('… and after a reload each tab is on its own subject, with everything there', (await activeName(p)) === 'Gwen' && (await moduleTexts(p)).filter(Boolean).join('|') === 'GWEN-CORE' && (await activeName(q)) === 'Peter Parker', `${await activeName(p)} / ${await activeName(q)}`)
+
+    // The second tab goes to Gwen; the first deletes her
+    const gwen = ((await tabs(p)).find((x) => x.name === 'Gwen') || {}).id
+    await tab(q, 'Gwen').click()
+    await waitPhotos(q, ['gwen.png'])
+    await barButton(p, 'Delete').click()
+    await p.locator('[role=alertdialog] button', { hasText: /^Delete Gwen$/ }).click()
+    await q.waitForFunction(() => document.querySelectorAll('[data-subjects] [role=tab]').length === 2, null, { timeout: 10000 }).catch(() => undefined)
+    await sleep(1200)
+    const s = await stored(q)
+    check('a subject deleted in one tab is gone from the other, which moves to the first subject and writes nothing back', (await tabs(q)).map((x) => x.name).join(',') === 'Abigail,Peter Parker' && (await activeName(q)) === 'Abigail' && !s[`nbr.subject.${gwen}.promptModules.v1`] && (await slot(q, `generator_${gwen}`)).length === 0, JSON.stringify(await tabs(q)))
+
+    // A photo added and the subject deleted at once: the photo does not come back
+    await tab(p, 'Peter Parker').click()
+    const peter = ((await tabs(p)).find((x) => x.name === 'Peter Parker') || {}).id
+    await addPhoto(p, 'peter.png', buf(gwen2Png))
+    await waitPhotos(p, ['peter.png'])
+    await barButton(p, 'Delete').click()
+    await p.locator('[role=alertdialog] button', { hasText: /^Delete Peter Parker$/ }).click()
+    await sleep(1200)
+    check('a subject deleted a moment after a photo was added takes the photo with it', (await slot(p, `generator_${peter}`)).length === 0 && (await tabs(p)).length === 1, (await slot(p, `generator_${peter}`)).join(','))
+
+    // A form that was open when a run starts is closed, not left to act on
+    await newSubject(p, 'Gwen')
+    await p.locator('[data-prompt-panel] textarea').nth(1).fill('GWEN-CORE')
+    await addPhoto(p, 'gwen.png', buf(gwenPng))
+    await waitPhotos(p, ['gwen.png'])
+    await barButton(p, 'Delete').click()
+    let release
+    one.gate.hold = new Promise((r) => { release = r })
+    await p.click('main button:has-text("Generate 1 image")')
+    await p.waitForFunction(() => [...document.querySelectorAll('main button')].some((b) => b.textContent.trim() === 'Stop'))
+    check('a question that was open when a run started is closed for the run', (await p.locator('[role=alertdialog]').count()) === 0 && (await p.locator('[data-subject-form]').count()) === 0)
+    one.gate.hold = null; release()
+    await p.waitForFunction(() => ![...document.querySelectorAll('main button')].some((b) => b.textContent.trim() === 'Stop'), null, { timeout: 60000 })
+    check('… and the subject is still there after it', (await activeName(p)) === 'Gwen' && (await p.locator('[role=alertdialog]').count()) === 0)
+
+    // A picture of hers is saved under her name
+    const [download] = await Promise.all([p.waitForEvent('download'), p.locator('main button[title^="Download"]').first().click()])
+    check('a picture made for Gwen is saved under her name', /^gwen-/.test(download.suggestedFilename()), download.suggestedFilename())
+
+    // The edit studio: its reference photos are named, and a retry sends the ones the edit was made with
+    await p.locator('button:has-text("✏️ Edit")').first().click()
+    await p.waitForSelector('[role=dialog] svg')
+    check('under the edit studio the subject cannot be switched', (await tabs(p)).every((t) => t.disabled))
+    const box = p.locator('[role=dialog] label', { hasText: 'reference photos' })
+    check('the studio says whose reference photos it would send', /Gwen’s reference photos \(1\)/.test(await box.innerText()), await box.innerText())
+    await box.locator('input').check()
+    await p.locator('[role=dialog] textarea').last().fill('keep her face like @1')
+    one.gate.refuse = true
+    await p.click('[role=dialog] button:has-text("Apply edit")')
+    await p.waitForSelector('[role=dialog] button:has-text("Try this edit again")', { timeout: 60000 })
+    const first = one.requests[one.requests.length - 1]
+    check('an edit with reference photos sends Gwen’s', sentPhotos(first).includes(gwenPng) && !sentPhotos(first).includes(abigailPng), `${sentPhotos(first).length} pictures`)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector('[role=dialog]', { state: 'detached' })
+    await tab(p, 'Abigail').click()
+    await addPhoto(p, 'abigail.png', buf(abigailPng))
+    await waitPhotos(p, ['abigail.png'])
+    await p.locator('button:has-text("✏️ Edit")').first().click()
+    await p.waitForSelector('[role=dialog] button:has-text("Try this edit again")')
+    one.gate.refuse = false
+    const before = one.requests.length
+    await p.click('[role=dialog] button:has-text("Try this edit again")')
+    await p.waitForFunction(() => /Done in|Done on/.test(document.querySelector('[role=dialog]').innerText), null, { timeout: 60000 })
+    const again = one.requests[before] || { body: {} }
+    check('tried again from another subject’s tab, it still sends Gwen’s photo, not the other subject’s', sentPhotos(again).includes(gwenPng) && !sentPhotos(again).includes(abigailPng), `${sentPhotos(again).length} pictures`)
+    check('… while a new edit there would send that tab’s', /Abigail’s reference photos \(1\)/.test(await p.locator('[role=dialog] label', { hasText: 'reference photos' }).innerText()))
+    await p.keyboard.press('Escape')
+    await p.waitForSelector('[role=dialog]', { state: 'detached' })
+    const [edited] = await Promise.all([p.waitForEvent('download'), p.locator('main button[title^="Download"]').first().click()])
+    check('the edited picture is saved under Gwen’s name as well', /^gwen-.*edit/.test(edited.suggestedFilename()), edited.suggestedFilename())
+    check('no errors in the two tabs', one.errors.length === 0, one.errors.join(' | '))
+    await one.context.close()
+  }
+  {
+    // Two devices, both open, each makes a subject: no question about which wins, and both stay
+    const shared = makeCloud()
+    const first = await device(browser, shared, answer, { seed: OLD })
+    await sleep(3000)
+    const second = await device(browser, shared, answer)
+    await newSubject(first.p, 'Gwen')
+    await first.p.locator('[data-prompt-panel] textarea').nth(1).fill('GWEN-CORE')
+    await addPhoto(first.p, 'gwen.png', buf(gwenPng))
+    await waitPhotos(first.p, ['gwen.png'])
+    await sleep(3200)
+    await newSubject(second.p, 'Mary')
+    await second.p.locator('[data-prompt-panel] textarea').nth(1).fill('MARY-CORE')
+    await addPhoto(second.p, 'mary.png', buf(gwen2Png))
+    await waitPhotos(second.p, ['mary.png'])
+    await sleep(3200)
+    const asked = await second.p.locator('text=Which version should win').count()
+    check('two devices that each made a subject are not asked which one wins', asked === 0 && shared.badNames.length === 0, `${asked} questions`)
+    await first.p.reload(); await first.p.waitForSelector('[data-subjects]')
+    await second.p.reload(); await second.p.waitForSelector('[data-subjects]')
+    const [t1, t2] = [await tabs(first.p), await tabs(second.p)]
+    check('after a reload both devices have both subjects', t1.map((x) => x.name).join(',') === 'Abigail,Gwen,Mary' && t2.map((x) => x.name).join(',') === 'Abigail,Gwen,Mary', `${t1.map((x) => x.name)} / ${t2.map((x) => x.name)}`)
+    await tab(first.p, 'Mary').click()
+    await waitPhotos(first.p, ['mary.png'])
+    check('… each with the other’s prompt and photo', (await moduleTexts(first.p)).filter(Boolean).join('|') === 'MARY-CORE')
+    // A deletion on one reaches the other, whatever is left of it there
+    await barButton(first.p, 'Delete').click()
+    await first.p.locator('[role=alertdialog] button', { hasText: /^Delete Mary$/ }).click()
+    await sleep(3200)
+    await second.p.reload(); await second.p.waitForSelector('[data-subjects]')
+    await sleep(1500)
+    const mary = t2.find((x) => x.name === 'Mary').id
+    const s2 = await stored(second.p)
+    check('a subject deleted on one device is gone on the other after a reload, prompt and photos', (await tabs(second.p)).map((x) => x.name).join(',') === 'Abigail,Gwen' && !s2[`nbr.subject.${mary}.promptModules.v1`] && (await slot(second.p, `generator_${mary}`)).length === 0, JSON.stringify(await tabs(second.p)))
+    check('no errors on the two devices', first.errors.length + second.errors.length === 0, [...first.errors, ...second.errors].join(' | '))
+    await first.context.close(); await second.context.close()
   }
 
   // =========================================================================
@@ -444,6 +591,48 @@ const settled = async (cloud) => {
     await p.reload()
     await p.waitForSelector('[data-subjects]')
     check('… and all of it is there after a reload', (await tabs(p)).map((x) => x.name).join(',') === 'Abigail Chase,Thalia,Gwen' && (await activeName(p)) === 'Thalia' && (await p.locator('[data-prompt-panel] textarea').first().inputValue()) === 'thalia plain prompt', JSON.stringify(await tabs(p)))
+    // (the stand-in file is not remembered over a reload: it is opened again, and holds what the page holds)
+    await panelButton('Open…').click()
+    await p.waitForFunction(() => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Reload from file'), null, { timeout: 15000 })
+    check('opening the file again changes nothing', (await tabs(p)).map((x) => x.name).join(',') === 'Abigail Chase,Thalia,Gwen' && (await activeName(p)) === 'Thalia', JSON.stringify(await tabs(p)))
+    // What is deleted here is deleted in the file, and says so for the other machines
+    await barButton(p, 'Delete').click()
+    await p.locator('[role=alertdialog] button', { hasText: /^Delete Thalia$/ }).click()
+    await p.waitForFunction(() => (JSON.parse(sessionStorage.getItem('file')).subjects.removed || []).includes('aaaa1111'), null, { timeout: 15000 }).catch(() => undefined)
+    f = await file()
+    check('a deleted subject leaves the file, which says that it was deleted', f.subjects.list.map((x) => x.name).join(',') === 'Abigail Chase,Gwen' && (f.subjects.removed || []).join(',') === 'aaaa1111' && !f.subjects.others.aaaa1111, JSON.stringify(f.subjects.removed))
+    // … and a file that says so takes the subject away where it still is
+    await sleep(1500)
+    await p.evaluate((id) => {
+      const f = JSON.parse(sessionStorage.getItem('file'))
+      f.updatedAt = Date.now() + 20000
+      f.subjects.list = f.subjects.list.filter((x) => x.id !== id)
+      delete f.subjects.others[id]
+      f.subjects.removed = [...(f.subjects.removed || []), id]
+      sessionStorage.setItem('file', JSON.stringify(f))
+    }, id)
+    await panelButton('Reload from file').click()
+    await p.waitForFunction(() => document.querySelectorAll('[data-subjects] [role=tab]').length === 1, null, { timeout: 15000 }).catch(() => undefined)
+    check('a file that says a subject was deleted takes it away here too', (await tabs(p)).map((x) => x.name).join(',') === 'Abigail Chase' && !(await stored(p))[`nbr.subject.${id}.promptModules.v1`], JSON.stringify(await tabs(p)))
+
+    // A file taken in by "Open…" that lacks a subject of this browser: what the page then holds is written back
+    await newSubject(p, 'Mary')
+    await p.locator('[data-prompt-panel] textarea').nth(1).fill('MARY-CORE')
+    await p.waitForFunction(() => (sessionStorage.getItem('file') || '').includes('MARY-CORE'), null, { timeout: 15000 })
+    await panelButton('Turn off').click()
+    await sleep(600)
+    await p.evaluate(() => {
+      const f = JSON.parse(sessionStorage.getItem('file'))
+      const mary = f.subjects.list.find((x) => x.name === 'Mary').id
+      f.updatedAt = Date.now() + 40000
+      f.subjects.list = f.subjects.list.filter((x) => x.id !== mary)
+      delete f.subjects.others[mary]
+      sessionStorage.setItem('file', JSON.stringify(f)); sessionStorage.setItem('writes', '0')
+    })
+    await panelButton('Open…').click()
+    await p.waitForFunction(() => (sessionStorage.getItem('file') || '').includes('MARY-CORE'), null, { timeout: 8000 }).catch(() => undefined)
+    f = await file()
+    check('a file opened without a subject this browser has: the subject is kept, and the file gets it', (await tabs(p)).map((x) => x.name).join(',') === 'Abigail Chase,Mary' && f.subjects.list.map((x) => x.name).join(',') === 'Abigail Chase,Mary' && JSON.stringify(f).includes('MARY-CORE'), f.subjects.list.map((x) => x.name).join(','))
     check('no errors with the settings file', errors.length === 0, errors.join(' | '))
     await p.context().close()
   }

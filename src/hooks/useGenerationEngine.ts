@@ -14,8 +14,11 @@ export function useGenerationEngine() {
 
   const start = useCallback(
     // `vertex`: through Vertex AI, with one entry in `keys` per request at a time
-    async (keys: string[], settings: Settings, references: ReferenceImage[], vertex = false) => {
-      await startRun(keys, settings, references, addImage, { vertex })
+    // `subject`: whose pictures these are (it goes into their file names)
+    async (keys: string[], settings: Settings, references: ReferenceImage[], vertex = false, subject?: string) => {
+      await startRun(keys, settings, references, (image) => addImage(subject ? { ...image, subject } : image), {
+        vertex,
+      })
     },
     [startRun, addImage],
   )

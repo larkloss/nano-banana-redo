@@ -1,24 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import type { PromptWorkspace } from '../types'
 import { useWorkspaceApi } from './usePromptWorkspace'
+import { forgetStoredReferences } from '../lib/refStore'
 import {
   MAIN_SUBJECT,
   cleanName,
   copyWorkspace,
   emptySubjectData,
   forgetSubject,
-  isUntouched,
+  isSubjectEntry,
   loadActiveSubject,
+  loadRemovedSubjects,
   loadSubjectData,
   loadSubjects,
+  markSubjectRemoved,
   mergeSubjectLists,
   newSubjectId,
   refSlot,
   saveActiveSubject,
+  saveSubject,
   saveSubjectPrompt,
   saveSubjectWorkspace,
-  saveSubjects,
   subjectsForFile,
+  tidyRemovedSubjects,
   type FileSubjects,
   type Subject,
   type SubjectData,
@@ -28,14 +32,18 @@ interface State {
   list: Subject[]
   activeId: string
   data: Record<string, SubjectData>
+  // Subjects that were deleted (the settings file carries them on)
+  removed: string[]
 }
 
 function loadState(): State {
+  tidyRemovedSubjects()
   const list = loadSubjects()
   return {
     list,
     activeId: loadActiveSubject(list),
     data: Object.fromEntries(list.map(({ id }) => [id, loadSubjectData(id)])),
+    removed: loadRemovedSubjects(),
   }
 }
 
@@ -69,18 +77,17 @@ export function useSubjects() {
   const saveTimer = useRef<number | undefined>(undefined)
   useEffect(() => {
     const write = () => {
-      const known = stored
       for (const { id } of state.list) {
         const data = state.data[id]
         if (!data) continue
         const workspace = JSON.stringify(data.workspace)
-        if (known.get(`w:${id}`) !== workspace) {
+        if (stored.get(`w:${id}`) !== workspace) {
           saveSubjectWorkspace(id, data.workspace)
-          known.set(`w:${id}`, workspace)
+          stored.set(`w:${id}`, workspace)
         }
-        if (id !== MAIN_SUBJECT && known.get(`p:${id}`) !== data.prompt) {
+        if (id !== MAIN_SUBJECT && stored.get(`p:${id}`) !== data.prompt) {
           saveSubjectPrompt(id, data.prompt)
-          known.set(`p:${id}`, data.prompt)
+          stored.set(`p:${id}`, data.prompt)
         }
       }
     }
@@ -88,13 +95,6 @@ export function useSubjects() {
     saveTimer.current = window.setTimeout(write, 500)
     return () => clearTimeout(saveTimer.current)
   }, [state.list, state.data, stored])
-
-  // The list and the subject the page is on are written as they change (not
-  // on opening: a browser that never touched them stores nothing about them)
-  const setList = (list: Subject[], more: Partial<State> = {}) => {
-    saveSubjects(list)
-    setState((prev) => ({ ...prev, ...more, list }))
-  }
 
   // --- the subject the page is on -----------------------------------------
   const setWorkspace = useCallback(
@@ -105,10 +105,7 @@ export function useSubjects() {
         const workspace = typeof action === 'function' ? action(current.workspace) : action
         return workspace === current.workspace
           ? prev
-          : {
-              ...prev,
-              data: { ...prev.data, [id]: { ...current, workspace } },
-            }
+          : { ...prev, data: { ...prev.data, [id]: { ...current, workspace } } }
       }),
     [],
   )
@@ -119,19 +116,16 @@ export function useSubjects() {
   const setPrompt = useCallback(
     (value: string) =>
       setState((prev) => {
+        if (!prev.list.some((s) => s.id === prev.activeId)) return prev
         const current = prev.data[prev.activeId] ?? emptySubjectData()
-        return {
-          ...prev,
-          data: {
-            ...prev.data,
-            [prev.activeId]: { ...current, prompt: value },
-          },
-        }
+        return { ...prev, data: { ...prev.data, [prev.activeId]: { ...current, prompt: value } } }
       }),
     [],
   )
 
   // --- the list -------------------------------------------------------------
+  // (each subject has an entry of its own, written as it is made or renamed:
+  // nothing here writes over what another tab or device made)
   const select = (id: string) => {
     if (!state.list.some((s) => s.id === id)) return
     saveActiveSubject(id)
@@ -149,76 +143,119 @@ export function useSubjects() {
     const from = state.data[activeId]
     const data: SubjectData =
       copy && from
-        ? {
-            workspace: copyWorkspace(from.workspace),
-            prompt: activeId === MAIN_SUBJECT ? copyPrompt : from.prompt,
-          }
+        ? { workspace: copyWorkspace(from.workspace), prompt: activeId === MAIN_SUBJECT ? copyPrompt : from.prompt }
         : emptySubjectData()
+    const subject: Subject = { id, name, created: Date.now() }
     // (written at once: a new subject is no keystroke)
+    saveSubject(subject)
     saveSubjectWorkspace(id, data.workspace)
     saveSubjectPrompt(id, data.prompt)
     stored.set(`w:${id}`, JSON.stringify(data.workspace))
     stored.set(`p:${id}`, data.prompt)
     saveActiveSubject(id)
-    setList([...state.list, { id, name }], {
-      activeId: id,
-      data: { ...state.data, [id]: data },
-    })
+    setState((prev) => ({ ...prev, list: [...prev.list, subject], activeId: id, data: { ...prev.data, [id]: data } }))
     return null
   }
 
   const rename = (id: string, rawName: string): string | null => {
     const name = cleanName(rawName)
+    const subject = state.list.find((s) => s.id === id)
+    if (!subject) return 'That subject is no longer there.'
     const problem = nameProblem(name, state.list, id)
     if (problem) return problem
-    setList(state.list.map((s) => (s.id === id ? { ...s, name } : s)))
+    saveSubject({ ...subject, name })
+    setState((prev) => ({ ...prev, list: prev.list.map((s) => (s.id === id ? { ...s, name } : s)) }))
     return null
   }
 
   // (the first subject stays: it is where everything from before is kept)
   const remove = (id: string) => {
     if (id === MAIN_SUBJECT || !state.list.some((s) => s.id === id)) return
-    const list = state.list.filter((s) => s.id !== id)
-    const data = { ...state.data }
-    delete data[id]
     forgetSubject(id)
     stored.delete(`w:${id}`)
     stored.delete(`p:${id}`)
-    const nextActive = state.activeId === id ? list[0].id : state.activeId
-    if (nextActive !== state.activeId) saveActiveSubject(nextActive)
-    setList(list, { activeId: nextActive, data })
+    if (state.activeId === id) saveActiveSubject(MAIN_SUBJECT)
+    setState((prev) => without(prev, [id]))
   }
+
+  // Another tab of this browser made, renamed or deleted a subject: this one
+  // takes the list as it now is. (A subject that is gone is no longer written
+  // to from here; the prompts this tab holds of the others stay as they are.)
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.storageArea !== localStorage || !isSubjectEntry(e.key)) return
+      const list = loadSubjects()
+      const removed = loadRemovedSubjects()
+      setState((prev) => {
+        const gone = prev.list.filter((s) => !list.some((now) => now.id === s.id)).map((s) => s.id)
+        for (const id of gone) forgetStoredReferences(refSlot(id), false)
+        const next = without(prev, gone)
+        const data = { ...next.data }
+        for (const { id } of list) {
+          if (data[id]) continue
+          data[id] = loadSubjectData(id)
+          stored.set(`w:${id}`, JSON.stringify(data[id].workspace))
+          stored.set(`p:${id}`, data[id].prompt)
+        }
+        return { ...next, list, data, removed }
+      })
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [stored])
 
   // --- the settings file ----------------------------------------------------
   const mainWorkspace = (state.data[MAIN_SUBJECT] ?? emptySubjectData()).workspace
-  const fileSubjects = useMemo(() => subjectsForFile(state.list, state.data), [state.list, state.data])
+  const fileSubjects = useMemo(
+    () => subjectsForFile(state.list, state.data, state.removed),
+    [state.list, state.data, state.removed],
+  )
 
   // What a settings file holds is taken over: the first subject's modules
-  // always, and — from a file that knows of subjects — its list and the
-  // prompts of the others. A subject only this browser has is kept (its
-  // reference photos are in no file, so a file must not take it away).
+  // always, and — from a file that knows of subjects — its subjects with
+  // their prompts. A subject only this browser has is kept (its reference
+  // photos are in no file), unless the file says that it was deleted.
   const latest = useRef(state)
   useEffect(() => {
     latest.current = state
   }, [state])
-  const adopt = useCallback((workspace: PromptWorkspace, subjects: FileSubjects | undefined) => {
-    const prev = latest.current
-    const data: Record<string, SubjectData> = {
-      ...prev.data,
-      [MAIN_SUBJECT]: {
-        ...(prev.data[MAIN_SUBJECT] ?? emptySubjectData()),
-        workspace,
-      },
-    }
-    if (!subjects) {
-      setState({ ...prev, data })
-      return
-    }
-    const list = mergeSubjectLists(subjects.list, prev.list)
-    for (const [id, entry] of Object.entries(subjects.others)) data[id] = entry
-    if (!isUntouched(list) || !isUntouched(prev.list)) saveSubjects(list)
-    setState({ list, activeId: prev.activeId, data })
-  }, [])
+  const adopt = useCallback(
+    (workspace: PromptWorkspace, subjects: FileSubjects | undefined) => {
+      const prev = latest.current
+      const data: Record<string, SubjectData> = {
+        ...prev.data,
+        [MAIN_SUBJECT]: { ...(prev.data[MAIN_SUBJECT] ?? emptySubjectData()), workspace },
+      }
+      if (!subjects) {
+        setState({ ...prev, data })
+        return
+      }
+      const list = mergeSubjectLists(subjects, prev.list)
+      const gone = prev.list.filter((s) => !list.some((now) => now.id === s.id)).map((s) => s.id)
+      for (const id of gone) {
+        forgetSubject(id)
+        stored.delete(`w:${id}`)
+        stored.delete(`p:${id}`)
+        delete data[id]
+      }
+      for (const subject of list) {
+        const before = prev.list.find((s) => s.id === subject.id)
+        // (the first subject has an entry only once it has another name)
+        if (before ? before.name !== subject.name || before.created !== subject.created : true) saveSubject(subject)
+        if (subjects.others[subject.id]) data[subject.id] = subjects.others[subject.id]
+        else if (!data[subject.id]) data[subject.id] = emptySubjectData()
+      }
+      // (a deletion the file knows of is passed on, also where the subject never was)
+      const removed = [...new Set([...prev.removed, ...gone, ...(subjects.removed ?? [])])]
+        .filter((id) => !list.some((s) => s.id === id))
+        .sort()
+      for (const id of removed) if (!prev.removed.includes(id) && !gone.includes(id)) markSubjectRemoved(id)
+      const activeId = list.some((s) => s.id === prev.activeId) ? prev.activeId : MAIN_SUBJECT
+      if (activeId !== prev.activeId) saveActiveSubject(activeId)
+      setState({ list, activeId, data, removed })
+    },
+    [stored],
+  )
 
   return {
     subjects: state.list,
@@ -236,5 +273,18 @@ export function useSubjects() {
     mainWorkspace,
     fileSubjects,
     adopt,
+  }
+}
+
+// The state without these subjects (the page moves to the first one if it was on one of them)
+function without(prev: State, ids: string[]): State {
+  if (ids.length === 0) return prev
+  const data = { ...prev.data }
+  for (const id of ids) delete data[id]
+  return {
+    list: prev.list.filter((s) => !ids.includes(s.id)),
+    activeId: ids.includes(prev.activeId) ? MAIN_SUBJECT : prev.activeId,
+    data,
+    removed: [...new Set([...prev.removed, ...ids])].sort(),
   }
 }

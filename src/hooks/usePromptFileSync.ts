@@ -62,6 +62,8 @@ export function usePromptFileSync({ workspace, settings, subjects, onAdopt }: Pa
     const handle = handleRef.current
     if (!handle) return
     const { workspace: w, settings: s, subjects: more } = liveRef.current
+    // (a write that was waiting while the same content was written already)
+    if (reason === 'auto' && bodyOf(w, s, more) === syncedRef.current) return
     const payload: PromptFilePayload = {
       version: 1,
       updatedAt: Date.now(),
@@ -151,18 +153,25 @@ export function usePromptFileSync({ workspace, settings, subjects, onAdopt }: Pa
       baselineRef.current = body
       return
     }
-    if (body === baselineRef.current) return
-    baselineRef.current = body
-    // Content that just arrived from the file isn't a local edit
-    if (body === syncedRef.current) return
-
-    localStampRef.current = Date.now()
-    writeLocalStamp(localStampRef.current)
-    if (syncedRef.current === null || !handleRef.current || status.kind === 'needs-permission') return
+    const connected = syncedRef.current !== null && handleRef.current !== null
+    if (body === baselineRef.current) {
+      // Nothing changed here — but a file that was just taken in may hold
+      // less than the page does (it lacks a subject that only this browser
+      // has, which is kept): then the page is written to it, once the file
+      // is connected
+      if (!connected || status.kind !== 'ready' || body === syncedRef.current) return
+    } else {
+      baselineRef.current = body
+      // Content that just arrived from the file isn't a local edit
+      if (body === syncedRef.current) return
+      localStampRef.current = Date.now()
+      writeLocalStamp(localStampRef.current)
+      if (!connected || status.kind === 'needs-permission') return
+    }
     clearTimeout(writeTimer.current)
     writeTimer.current = window.setTimeout(() => void push('auto'), WRITE_DEBOUNCE_MS)
-    return () => clearTimeout(writeTimer.current)
   }, [workspace, settings, subjects, push, status.kind])
+  useEffect(() => () => clearTimeout(writeTimer.current), [])
 
   // A picker that refuses to open must say why — silently doing nothing looks
   // like a dead button. Cancelling still resolves to null and stays quiet.
