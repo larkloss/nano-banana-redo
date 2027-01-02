@@ -441,9 +441,10 @@ const image = (call) => config(call).imageConfig || {}
     const editParts = edit.body.contents[0].parts
     check('an edit from the studio goes the same way: the picture attached, the user’s turn, a PNG answer, the people settings', /Done on the first try/.test(edited) && net.vertex.length === sentBefore + 1 && edit.url === url(NB3) && edit.body.contents[0].role === 'user' && editParts.some((part) => part.inlineData?.data) && /make it warmer/.test(editParts[editParts.length - 1].text) && image(edit).personGeneration === 'ALLOW_ADULT' && image(edit).prominentPeople === 'ALLOW_PROMINENT_PEOPLE' && image(edit).imageOutputOptions?.mimeType === 'image/png' && bearer(edit) === gis.granted[0], short(edited))
 
-    // A painted edit
+    // A painted edit (at the thinking level picked in the studio, which has its own)
     await p.locator(`${DLG} section:nth-of-type(1) button:has(img[alt="Original"])`).first().click()
     await frame(p)
+    await p.locator('select#studio-thinking').selectOption('medium')
     await paint(p, [0.3, 0.4], [0.6, 0.5])
     const paintedText = await apply(p, 'turn it into green glass')
     const painted = net.vertex[net.vertex.length - 1]
@@ -1653,6 +1654,9 @@ const image = (call) => config(call).imageConfig || {}
       await p.waitForFunction(() => document.querySelectorAll('main img[alt^="ref"]').length === 2)
       await run(p)
       await openStudio(p)
+      // (the studio has a thinking level of its own since; before, it was the
+      // main page's — the same one is picked, so that the same is asked for)
+      await p.locator('select#studio-thinking').selectOption('medium')
       await apply(p, 'make it warmer')
       await p.locator(`${DLG} section:nth-of-type(1) button:has(img[alt="Original"])`).first().click()
       await frame(p)

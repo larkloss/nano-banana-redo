@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
-import type { GeneratedImage, ReferenceImage, RunStatus, Settings } from '../types'
+import type { GeneratedImage, ReferenceImage, RunStatus, Settings, ThinkingChoice } from '../types'
 import { useRetryRun, type FinishedRun } from './useRetryRun'
 import { imageToReference } from '../lib/imageUtils'
 import { getModel, imageSizeForPixels } from '../lib/models'
@@ -76,6 +76,9 @@ export interface EditTurn {
   guideSmallUrl?: string
   sourceVersionId: string
   withReferences: boolean
+  // The reference photos it was sent with: the ones of the subject the page
+  // was on then. A retry sends the same, whatever subject the page is on by then.
+  references?: ReferenceImage[]
   // Keep everything away from the arrows exactly as it was
   localOnly: boolean
   // … after asking a Gemini model where the things the arrows point at are
@@ -86,6 +89,8 @@ export interface EditTurn {
   paint?: PaintStroke[]
   candidates: number
   modelId: string
+  // The thinking level picked in the studio (models that have the choice)
+  thinkingLevel?: ThinkingChoice
   status: TurnStatus
   resultVersionIds: string[]
   attempts: number
@@ -113,6 +118,7 @@ export interface EditRequest {
   // The area painted on the picture, for a painted edit (arrows are not sent)
   paint?: PaintStroke[]
   modelId: string
+  thinkingLevel: ThinkingChoice
 }
 
 interface Options {
@@ -218,8 +224,10 @@ export function useEditStudio({ settings, references, onResult }: Options) {
       // The picture being edited always goes first; reference photos ride
       // along behind it when asked for, within the provider's source limit
       const extras = turn.withReferences
-        ? references.slice(0, studioReferenceSlots(turn.modelId, turn.marks.length > 0))
+        ? (turn.references ?? references).slice(0, studioReferenceSlots(turn.modelId, turn.marks.length > 0))
         : []
+      // (the studio's own choice; a turn from before it had one: the settings')
+      const thinkingLevel = turn.thinkingLevel ?? settings.thinkingLevel
 
       busyRef.current = true
       cancelledRef.current = false
@@ -244,6 +252,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         versionCounters.current[sessionId] = number + 1
         const tagged: GeneratedImage = {
           ...image,
+          ...(source.image.subject ? { subject: source.image.subject } : {}),
           edit: { sessionId, version: number, prompt: summarizeEdit(turn.prompt, turn.marks) },
           ...(extra && settings.format !== image.format ? { saveAs: settings.format } : {}),
         }
@@ -298,7 +307,14 @@ export function useEditStudio({ settings, references, onResult }: Options) {
           const finished = await run.start(
             keys,
             // (the composite is a PNG, and is kept as the bytes it is)
-            { ...settings, modelId: turn.modelId, prompt: turn.prompt, targetCount: turn.candidates, format: 'png' },
+            {
+              ...settings,
+              modelId: turn.modelId,
+              thinkingLevel,
+              prompt: turn.prompt,
+              targetCount: turn.candidates,
+              format: 'png',
+            },
             [],
             (image, part) => {
               const info = editor.extras.get(part)
@@ -313,7 +329,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
                   {
                     modelId: turn.modelId,
                     instruction: turn.prompt,
-                    thinkingLevel: settings.thinkingLevel,
+                    thinkingLevel,
                     ...(vertex ? { vertex: { people: peopleConfig(settings), filters: filtersConfig(settings) } } : {}),
                   },
                   isMockMode(),
@@ -370,6 +386,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
           const requestSettings: Settings = {
             ...settings,
             modelId: turn.modelId,
+            thinkingLevel,
             // The typed model ID override belongs to the main settings' model;
             // picking a different model in the studio must actually switch
             xaiModelId: turn.modelId === settings.modelId ? settings.xaiModelId : '',
@@ -496,12 +513,14 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         guideUrl: null,
         sourceVersionId: session.selectedVersionId,
         withReferences: request.withReferences && !paint,
+        ...(request.withReferences && !paint ? { references } : {}),
         localOnly: request.localOnly && !paint,
         findObject: request.findObject && request.localOnly && marks.length > 0,
         locatorModel: request.locatorModel,
         ...(paint ? { paint } : {}),
         candidates: request.candidates,
         modelId: request.modelId,
+        thinkingLevel: request.thinkingLevel,
         status: 'running',
         resultVersionIds: [],
         attempts: 0,
@@ -509,7 +528,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         errorMessage: null,
       })
     },
-    [sessions, busy, runTurn],
+    [sessions, busy, runTurn, references],
   )
 
   // Runs a finished turn again from the same source — same prompt, fresh
@@ -566,6 +585,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
         const prompt = (version.image.edit?.prompt ?? '').replace(/ \(touched up\)$/, '')
         const tagged: GeneratedImage = {
           ...image,
+          ...(version.image.subject ? { subject: version.image.subject } : {}),
           edit: { sessionId, version: number, prompt: `${prompt} (touched up)` },
           ...(settings.format !== image.format ? { saveAs: settings.format } : {}),
         }
@@ -631,6 +651,7 @@ export function useEditStudio({ settings, references, onResult }: Options) {
       const prompt = source.image.edit?.prompt ?? ''
       const tagged: GeneratedImage = {
         ...image,
+        ...(source.image.subject ? { subject: source.image.subject } : {}),
         edit: { sessionId, version: number, prompt: `${prompt} (whole picture)` },
       }
       const version: EditVersion = {

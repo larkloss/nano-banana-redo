@@ -1,5 +1,6 @@
 import type { GeneratedImage, OutputFormat, ParsedImagePart } from '../types'
 import { getModel } from './models'
+import { fileTag } from './subjects'
 import { toFullColourJpeg } from './jpegExport'
 import { keepOnDisk } from './blobStore'
 import { zipStore } from './zipStore'
@@ -330,13 +331,13 @@ export function makeFilename(image: GeneratedImage, index: number): string {
     const stamp = new Date(image.createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-')
     const slug = getModel(image.modelId).filenameSlug
     const ext = image.mimeType.includes('webm') ? 'webm' : 'mp4'
-    return `abigail-${slug}_${stamp}_${String(index + 1).padStart(2, '0')}.${ext}`
+    return `${fileTag(image.subject)}-${slug}_${stamp}_${String(index + 1).padStart(2, '0')}.${ext}`
   }
   const ext = (image.saveAs ?? image.format) === 'jpg' ? 'jpg' : 'png'
   const stamp = new Date(image.createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-')
   const slug = image.uploaded ? 'upload' : getModel(image.modelId).filenameSlug
   const edit = image.edit ? `-edit-v${image.edit.version}` : ''
-  return `abigail-${slug}${edit}_${stamp}_${String(index + 1).padStart(2, '0')}.${ext}`
+  return `${fileTag(image.subject)}-${slug}${edit}_${stamp}_${String(index + 1).padStart(2, '0')}.${ext}`
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
@@ -391,7 +392,11 @@ export async function downloadImage(image: GeneratedImage, index: number): Promi
 export async function downloadAllAsZip(images: GeneratedImage[]): Promise<void> {
   const blobs = await Promise.all(images.map(exportBlob))
   const blob = await zipStore(images.map((img, i) => ({ name: makeFilename(img, i), blob: blobs[i] })))
-  downloadBlob(blob, `abigail-chase_${Date.now()}.zip`)
+  // (named after the subject when the pictures are all of one)
+  const subjects = new Set(images.map((img) => img.subject))
+  const only = subjects.size === 1 ? [...subjects][0] : undefined
+  const name = subjects.size > 1 ? 'nano-banana' : !only || only === 'Abigail' ? 'abigail-chase' : fileTag(only)
+  downloadBlob(blob, `${name}_${Date.now()}.zip`)
 }
 
 // Inline image data has a ~20MB request ceiling on Gemini, and a 4K PNG can

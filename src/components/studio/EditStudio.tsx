@@ -22,7 +22,7 @@ import {
   type PaintStroke,
 } from '../../lib/paint'
 import { paintsInModelShapes } from '../../lib/paintEditClient'
-import { goesThroughVertex, useGoogleAccess } from '../../lib/googleAccess'
+import { goesThroughVertex, routeFor, useGoogleAccess, type GoogleAccess } from '../../lib/googleAccess'
 import { useFiltersMemory } from '../../lib/vertex'
 import { contentFiltersNow } from '../../lib/vertexFilterWords'
 import { MarkedImage, type FoundBox } from './MarkedImage'
@@ -35,8 +35,9 @@ interface Props {
   settings: Settings
   // Changes one of the main settings from in here (the thinking level, which
   // edits share with the generator)
-  onUpdateSettings: (patch: Partial<Settings>) => void
   referenceCount: number
+  // Whose reference photos those are: the subject the main page is on
+  referenceOwner: string
   // null while the edit is still being prepared (nothing sent yet)
   runState: RunState | null
   isRunning: boolean
@@ -55,6 +56,20 @@ interface Props {
 }
 
 const IMAGE_MODELS = MODELS.filter((m) => m.output === 'image')
+// The model an edit starts on: Nano Banana 3 — the one that can keep an edit
+// to a painted area, asked at the thinking level of the settings (High unless
+// another was chosen) — whatever the main page draws with. Only where it
+// cannot be asked from this browser (no Google key, and Vertex AI not set
+// up) does the studio start on the main page's model instead.
+const STUDIO_MODEL = 'gemini-nano-banana-3'
+function startingModel(session: EditSession, mainModelId: string, access: GoogleAccess): string {
+  // (a chain that was edited before goes on with the model of its last edit)
+  const last = session.turns[session.turns.length - 1]?.modelId
+  if (last && IMAGE_MODELS.some((m) => m.id === last)) return last
+  const keys = loadApiKeys('gemini').filter(Boolean)
+  if (routeFor(STUDIO_MODEL, access, keys, isMockMode()).via !== 'none') return STUDIO_MODEL
+  return getModel(mainModelId).output === 'image' ? mainModelId : IMAGE_MODELS[0].id
+}
 // Touch-up spot sizes, as a share of the picture's shorter side
 const TOUCH_SIZES = [
   { label: 'S', r: 0.035 },
@@ -79,8 +94,8 @@ const SUGGESTIONS = [
 export function EditStudio({
   session,
   settings,
-  onUpdateSettings,
   referenceCount,
+  referenceOwner,
   runState,
   isRunning,
   runningTurn,
@@ -96,13 +111,12 @@ export function EditStudio({
   const [prompt, setPrompt] = useState('')
   const [candidates, setCandidates] = useState(1)
   const [withReferences, setWithReferences] = useState(false)
-  const [modelId, setModelId] = useState(() =>
-    getModel(settings.modelId).output === 'image' ? settings.modelId : IMAGE_MODELS[0].id,
-  )
+  const googleAccess = useGoogleAccess()
+  const [modelId, setModelId] = useState(() => startingModel(session, settings.modelId, googleAccess))
   const studioModel = getModel(modelId)
   // Edits with this model go through Vertex AI (chosen in the settings
   // panel): the people settings made there apply here as well
-  const viaVertex = goesThroughVertex(modelId, useGoogleAccess())
+  const viaVertex = goesThroughVertex(modelId, googleAccess)
   // How the content filters go out for this model (it follows what the tab
   // remembers of what Google took)
   useFiltersMemory()
@@ -270,6 +284,7 @@ export function EditStudio({
         candidates,
         withReferences: false,
         modelId,
+        thinkingLevel: prefs.thinking,
         localOnly: false,
         findObject: false,
         locatorModel: prefs.locatorModel || DEFAULT_LOCATOR_MODEL,
@@ -287,6 +302,7 @@ export function EditStudio({
       candidates,
       withReferences: withReferences && referenceCount > 0,
       modelId,
+      thinkingLevel: prefs.thinking,
       localOnly: localOnly && marks.length > 0,
       findObject: prefs.findObject && hasGoogleKey,
       locatorModel: prefs.locatorModel || DEFAULT_LOCATOR_MODEL,
@@ -439,10 +455,10 @@ export function EditStudio({
                 </label>
                 <select
                   id="studio-thinking"
-                  value={settings.thinkingLevel}
-                  onChange={(e) => onUpdateSettings({ thinkingLevel: e.target.value as Settings['thinkingLevel'] })}
+                  value={prefs.thinking}
+                  onChange={(e) => updatePrefs({ thinking: e.target.value as Settings['thinkingLevel'] })}
                   disabled={isRunning}
-                  title="How hard the model thinks before it draws. High follows the instruction most closely; Medium is Google’s own default; Minimal is the fastest. Thinking is billed, and at High a 4K picture can take minutes. The same setting as on the main page."
+                  title="How hard the model thinks before it draws. High follows the instruction most closely; Medium is Google’s own default; Minimal is the fastest. Thinking is billed, and at High a 4K picture can take minutes. The studio’s own choice, remembered: it starts on High, whatever the main page generates at."
                   className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 outline-none focus:border-blue-500 disabled:opacity-50"
                 >
                   {studioModel.thinkingLevels.map((level) => (
@@ -1017,7 +1033,7 @@ export function EditStudio({
                       painting
                         ? 'Reference photos are not sent with painted edits in this version — only the picture and the painted area'
                         : referenceCount > 0
-                          ? 'Also send your reference photos so the face stays consistent — point at one with @1, @2, … in an instruction'
+                          ? `Also send ${referenceOwner}’s reference photos (the subject the main page is on) so the face stays consistent — point at one with @1, @2, … in an instruction`
                           : 'No reference photos added on the main page'
                     }
                   >
@@ -1028,7 +1044,7 @@ export function EditStudio({
                       onChange={(e) => setWithReferences(e.target.checked)}
                       className="accent-blue-500"
                     />
-                    + reference photos
+                    + {referenceOwner}’s reference photos
                     {referenceCount === 0 || painting
                       ? ''
                       : referencesSent < referenceCount

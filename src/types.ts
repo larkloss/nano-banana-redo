@@ -110,6 +110,9 @@ export interface ReferenceImage {
 
 export interface GeneratedImage {
   id: string
+  // Whose picture it is: the subject the page was on when it was made (an
+  // edit: that of the picture it was made from). In the file's name.
+  subject?: string
   // 'video' items come from Gemini Omni and play instead of rendering as a still
   kind: 'image' | 'video'
   blob: Blob

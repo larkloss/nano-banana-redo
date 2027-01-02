@@ -50,7 +50,24 @@ export function onStoredReferencesChange(listener: (slot: string, refs: StoredRe
   changeListener = listener
 }
 
+// Slots whose subject was deleted while this page was open: a write that was
+// still waiting for one of them must not bring its photos back
+const forgotten = new Set<string>()
+
+// Empties a slot for good (its subject was deleted). `write: false` when
+// another tab already emptied it and this one only has to stop writing to it.
+export function forgetStoredReferences(slot: string, write = true): void {
+  forgotten.add(slot)
+  if (write) void saveStoredReferences(slot, [])
+}
+
+// … unless the subject is there again (brought back by a settings file, say)
+export function rememberStoredReferences(slot: string): void {
+  forgotten.delete(slot)
+}
+
 export async function saveStoredReferences(slot: string, refs: StoredReference[], notify = true): Promise<void> {
+  if (forgotten.has(slot) && refs.length > 0) return
   if (notify) changeListener?.(slot, refs)
   try {
     const db = await openDb()
