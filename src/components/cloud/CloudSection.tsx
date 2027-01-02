@@ -3,6 +3,7 @@ import { importIntoCloud, signOut, useCloudStatus } from '../../lib/cloud'
 import { parsePayloadText } from '../../lib/promptFile'
 import { loadPromptWorkspace, loadSettings } from '../../lib/storage'
 import { downloadBlob } from '../../lib/imageUtils'
+import { storedSubjectsForFile, subjectStorageValues } from '../../lib/subjects'
 import { statusText } from './statusText'
 
 // Replaces the "save to a file" card when the app runs from the cloud
@@ -22,6 +23,8 @@ export function CloudSection() {
       await importIntoCloud({
         'nbr.promptModules.v1': JSON.stringify(payload.workspace),
         'nbr.settings.v1': JSON.stringify(payload.settings),
+        // (the other subjects, from a file that has them; ones only this browser has are kept)
+        ...(payload.subjects ? subjectStorageValues(payload.subjects) : {}),
       })
     } catch (err) {
       setImportState({ busy: false, error: err instanceof Error ? err.message : String(err) })
@@ -29,7 +32,14 @@ export function CloudSection() {
   }
 
   const downloadBackup = () => {
-    const payload = { version: 1, updatedAt: Date.now(), workspace: loadPromptWorkspace(), settings: loadSettings() }
+    const subjects = storedSubjectsForFile()
+    const payload = {
+      version: 1,
+      updatedAt: Date.now(),
+      workspace: loadPromptWorkspace(),
+      settings: loadSettings(),
+      ...(subjects ? { subjects } : {}),
+    }
     const stamp = new Date().toISOString().slice(0, 10)
     downloadBlob(
       new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),

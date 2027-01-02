@@ -3,8 +3,9 @@
 Two zero-backend web apps built on Google's Gemini image models (the "Nano Banana"
 family), modeled after the Google AI Studio UI:
 
-1. **Generator** (`nano-banana.html` / `index.html`) — **Abigail Chase** fan-art
-   generation with auto-retry until the target image count is reached.
+1. **Generator** (`nano-banana.html` / `index.html`) — fan-art generation, one
+   **subject** (character) at a time, with auto-retry until the target image count is
+   reached.
 2. **Region editor** (`nano-banana-edit.html` / `edit.html`) — 局部重绘: upload an
    image, select region(s) with rectangle/ellipse/lasso tools, and have the model
    re-render only that region — everything outside stays pixel-identical.
@@ -40,6 +41,16 @@ npm run dev
 
 ## Features
 
+- **Subjects**: the tabs above the prompt say who the pictures are of. Each subject has
+  its own prompt — the modules with their variants, and the plain prompt — and its own
+  reference photos; choosing another tab swaps all of them. "+ New subject" starts one
+  empty or with a copy of the current subject's prompt (reference photos are never
+  copied); a subject can be renamed, and any but the first deleted (its prompt and photos
+  go with it; pictures already made stay). What the app held before there were subjects is
+  the first one, "Abigail". Model, sizes, keys and the gallery are shared. Subjects follow
+  the cloud sync and the prompts travel in the settings file (which carries no photos and
+  never takes away a subject that only the browser has); which tab a browser is on is its
+  own
 - **Models**: Nano Banana 3 (`gemini-nano-banana-3`, the default), Nano Banana 2.1
   (`gemini-nano-banana-2.1`), Nano Banana Pro (`gemini-3-pro-image-preview`)
 - **System instructions**: optional AI Studio-style instruction box below the model
@@ -60,6 +71,10 @@ npm run dev
   going. Note: Gemini rate limits are per Google Cloud *project*, so the two keys must come
   from different projects to actually double throughput
 - **Gallery**: lightbox view, per-image download, download-all as zip
+- **Edit studio's model**: the studio starts on Nano Banana 3 whatever the main page
+  draws with (at the thinking level of the settings — High unless another was picked); only
+  where Nano Banana 3 cannot be asked from the browser (no Google key and no Vertex AI set
+  up) does it start on the main page's model. The menu in the studio switches it per chain
 - **Paint area** (edit studio, Nano Banana 3): brush over what should change and say what to
   do there; only the painted area is taken from the model's answer, the rest of the picture
   stays the original, pixel for pixel

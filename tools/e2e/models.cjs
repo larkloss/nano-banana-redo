@@ -112,9 +112,33 @@ const menu = (p) => p.locator(`select:has(option[value="${NEWEST}"])`).first()
     check('which has no thinking choice on the main page', (await p.locator('button').filter({ hasText: /^Minimal$/ }).count()) === 0)
     await generate(p, 1)
     check('and that model is the one asked, at "high" as before', requests[0]?.model === BEFORE && requests[0]?.body?.generationConfig?.thinkingConfig?.thinkingLevel === 'HIGH', `${requests[0]?.model} ${JSON.stringify(requests[0]?.body?.generationConfig?.thinkingConfig)}`)
+    // The edit studio starts on the newest model all the same, at "high"
+    await p.locator('button:has-text("✏️ Edit")').first().click()
+    await p.waitForSelector('[role=dialog] svg')
+    check('the edit studio starts on the newest model, whatever the main page draws with', (await p.locator('[role=dialog] #studio-model').inputValue()) === NEWEST && (await p.locator('[role=dialog] #studio-thinking').inputValue()) === 'high', await p.locator('[role=dialog] #studio-model').inputValue())
+    await p.locator('[role=dialog] textarea').last().fill('make it warmer')
+    await p.click('[role=dialog] button:has-text("Apply edit")')
+    await p.waitForFunction(() => /Done in|Done on|Gave up|went wrong|Stopped/.test(document.querySelector('[role=dialog]').innerText), null, { timeout: 60000 })
+    const edit = requests[requests.length - 1] || {}
+    check('an edit is asked of it, at the "high" thinking level', requests.length === 2 && edit.model === NEWEST && edit.body?.generationConfig?.thinkingConfig?.thinkingLevel === 'HIGH', `${edit.model} ${JSON.stringify(edit.body?.generationConfig?.thinkingConfig)}`)
+    await p.keyboard.press('Escape')
+    await p.waitForSelector('[role=dialog]', { state: 'detached' })
+    check('the main page stays on the model it was on', (await menu(p).inputValue()) === BEFORE)
     await menu(p).selectOption(NEWEST)
-    await generate(p, 2)
-    check('picking the newest model in the menu switches to it', requests[1]?.model === NEWEST, String(requests[1]?.model))
+    await generate(p, 3)
+    check('picking the newest model in the menu switches to it', requests[2]?.model === NEWEST, String(requests[2]?.model))
+    await p.close()
+  }
+  {
+    // No Google key in this browser (another maker's only): the studio cannot
+    // ask the newest model, and starts on the main page's
+    const OTHER = 'gpt-image-2'
+    const { p } = await open(browser, picture, { modelId: OTHER })
+    await p.evaluate(() => { localStorage.removeItem('nbr.apiKey'); localStorage.setItem('nbr.openaiApiKey', 'o') })
+    await p.reload()
+    await p.locator('input[type=file]').last().setInputFiles({ name: 'mine.png', mimeType: 'image/png', buffer: Buffer.from(picture, 'base64') })
+    await p.waitForSelector('[role=dialog] #studio-model', { timeout: 20000 })
+    check('without a Google key the studio starts on the main page’s model', (await p.locator('[role=dialog] #studio-model').inputValue()) === OTHER, await p.locator('[role=dialog] #studio-model').inputValue())
     await p.close()
   }
 

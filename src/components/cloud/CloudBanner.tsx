@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { keepThisVersion, loadCloudVersion, signOut, useCloudStatus } from '../../lib/cloud'
 import { StatusDot } from './CloudSection'
 import { statusText } from './statusText'
+import { describeSubjectEntry } from '../../lib/subjects'
 
 // Problems that need a decision float at the top of every page. With `pill`,
 // a small status chip (with sign-out) also sits in the corner — for the edit
@@ -106,6 +107,6 @@ const KEY_LABELS: Record<string, string> = {
 }
 
 function describeKeys(keys: string[]): string {
-  const labels = [...new Set(keys.map((k) => KEY_LABELS[k] ?? k.replace(/^nbr\./, '')))]
+  const labels = [...new Set(keys.map((k) => KEY_LABELS[k] ?? describeSubjectEntry(k) ?? k.replace(/^nbr\./, '')))]
   return labels.join(', ') || 'settings'
 }

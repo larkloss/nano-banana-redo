@@ -1,53 +1,105 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReferenceImage } from '../types'
 import { loadStoredReferences, saveStoredReferences } from '../lib/refStore'
 import { base64ToBlob } from '../lib/imageUtils'
 
+interface Held {
+  slot: string
+  refs: ReferenceImage[]
+  // No writes until the slot's stored photos have been read — otherwise the
+  // empty list it starts with would wipe what is stored
+  loaded: boolean
+}
+
 // Drop-in replacement for useState<ReferenceImage[]> that restores references
-// from IndexedDB on mount and persists every change, so a page reload doesn't
-// lose the character reference photos.
+// from IndexedDB and persists every change, so a page reload doesn't lose the
+// reference photos. The slot may change (each subject has its own): the
+// photos of the slot that is left are written before those of the new one
+// are read, and nothing of the one is ever written under the other.
 export function usePersistedReferences(slot: string): [ReferenceImage[], (refs: ReferenceImage[]) => void] {
-  const [references, setReferences] = useState<ReferenceImage[]>([])
-  // No writes until the initial load resolves — otherwise the initial empty
-  // state would wipe what's already stored.
-  const loadedRef = useRef(false)
+  const [held, setHeld] = useState<Held>({ slot, refs: [], loaded: false })
+  // (another slot: start over, in the same render)
+  if (held.slot !== slot) setHeld({ slot, refs: [], loaded: false })
+  const references = held.slot === slot ? held.refs : NONE
+
+  // A change that is waiting to be written, with the slot it belongs to
+  const pending = useRef<{ slot: string; refs: ReferenceImage[] } | null>(null)
   const saveTimer = useRef<number | undefined>(undefined)
+  const flush = () => {
+    clearTimeout(saveTimer.current)
+    const waiting = pending.current
+    pending.current = null
+    if (!waiting) return
+    void saveStoredReferences(
+      waiting.slot,
+      waiting.refs.map(({ id, name, mimeType, base64 }) => ({
+        id,
+        name,
+        mimeType,
+        base64,
+      })),
+    )
+  }
 
   useEffect(() => {
     let cancelled = false
     void loadStoredReferences(slot).then((stored) => {
       if (cancelled) return
-      loadedRef.current = true
-      if (stored.length === 0) return
-      // If the user already added references before the load resolved, theirs win
-      setReferences((prev) =>
-        prev.length > 0
-          ? prev
-          : stored.map((s) => ({
-              id: typeof s.id === 'string' ? s.id : crypto.randomUUID(),
-              name: typeof s.name === 'string' ? s.name : 'reference',
-              mimeType: s.mimeType,
-              base64: s.base64,
-              objectUrl: URL.createObjectURL(base64ToBlob(s.base64, s.mimeType)),
-            })),
-      )
+      setHeld((prev) => {
+        if (prev.slot !== slot) return prev
+        // If the user already added references before the load resolved, theirs win
+        if (prev.refs.length > 0 || stored.length === 0) return { ...prev, loaded: true }
+        return {
+          slot,
+          loaded: true,
+          refs: stored.map((s) => ({
+            id: typeof s.id === 'string' ? s.id : crypto.randomUUID(),
+            name: typeof s.name === 'string' ? s.name : 'reference',
+            mimeType: s.mimeType,
+            base64: s.base64,
+            objectUrl: URL.createObjectURL(base64ToBlob(s.base64, s.mimeType)),
+          })),
+        }
+      })
     })
     return () => {
       cancelled = true
+      // (leaving the slot: what was waiting is written now, under its own slot)
+      flush()
     }
   }, [slot])
 
+  // Written a moment after the last change. (Not on the load itself when it
+  // brought nothing new — but, as ever, once after it.)
+  const lastWritten = useRef<ReferenceImage[] | null>(null)
   useEffect(() => {
-    if (!loadedRef.current) return
+    if (!held.loaded || held.slot !== slot || lastWritten.current === held.refs) return
+    lastWritten.current = held.refs
+    pending.current = { slot: held.slot, refs: held.refs }
     clearTimeout(saveTimer.current)
-    saveTimer.current = window.setTimeout(() => {
-      void saveStoredReferences(
-        slot,
-        references.map(({ id, name, mimeType, base64 }) => ({ id, name, mimeType, base64 })),
-      )
-    }, 400)
-    return () => clearTimeout(saveTimer.current)
-  }, [references, slot])
+    saveTimer.current = window.setTimeout(flush, 400)
+  }, [held, slot])
 
+  // The addresses the photos of a slot were shown from are let go when the
+  // page moves on to another slot
+  const shown = useRef<{ slot: string; urls: string[] }>({ slot, urls: [] })
+  useEffect(() => {
+    if (shown.current.slot !== held.slot) {
+      const old = shown.current.urls
+      // (after the new slot's first paint: nothing shows them any more)
+      window.setTimeout(() => old.forEach((url) => URL.revokeObjectURL(url)), 0)
+    }
+    shown.current = {
+      slot: held.slot,
+      urls: held.refs.map((r) => r.objectUrl),
+    }
+  }, [held])
+
+  const setReferences = useCallback(
+    (refs: ReferenceImage[]) => setHeld((prev) => (prev.slot === slot ? { ...prev, refs } : prev)),
+    [slot],
+  )
   return [references, setReferences]
 }
+
+const NONE: ReferenceImage[] = []

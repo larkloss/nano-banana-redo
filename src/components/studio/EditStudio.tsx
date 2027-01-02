@@ -22,7 +22,7 @@ import {
   type PaintStroke,
 } from '../../lib/paint'
 import { paintsInModelShapes } from '../../lib/paintEditClient'
-import { goesThroughVertex, useGoogleAccess } from '../../lib/googleAccess'
+import { goesThroughVertex, routeFor, useGoogleAccess, type GoogleAccess } from '../../lib/googleAccess'
 import { useFiltersMemory } from '../../lib/vertex'
 import { contentFiltersNow } from '../../lib/vertexFilterWords'
 import { MarkedImage, type FoundBox } from './MarkedImage'
@@ -55,6 +55,17 @@ interface Props {
 }
 
 const IMAGE_MODELS = MODELS.filter((m) => m.output === 'image')
+// The model an edit starts on: Nano Banana 3 — the one that can keep an edit
+// to a painted area, asked at the thinking level of the settings (High unless
+// another was chosen) — whatever the main page draws with. Only where it
+// cannot be asked from this browser (no Google key, and Vertex AI not set
+// up) does the studio start on the main page's model instead.
+const STUDIO_MODEL = 'gemini-nano-banana-3'
+function startingModel(mainModelId: string, access: GoogleAccess): string {
+  const keys = loadApiKeys('gemini').filter(Boolean)
+  if (routeFor(STUDIO_MODEL, access, keys, isMockMode()).via !== 'none') return STUDIO_MODEL
+  return getModel(mainModelId).output === 'image' ? mainModelId : IMAGE_MODELS[0].id
+}
 // Touch-up spot sizes, as a share of the picture's shorter side
 const TOUCH_SIZES = [
   { label: 'S', r: 0.035 },
@@ -96,13 +107,12 @@ export function EditStudio({
   const [prompt, setPrompt] = useState('')
   const [candidates, setCandidates] = useState(1)
   const [withReferences, setWithReferences] = useState(false)
-  const [modelId, setModelId] = useState(() =>
-    getModel(settings.modelId).output === 'image' ? settings.modelId : IMAGE_MODELS[0].id,
-  )
+  const googleAccess = useGoogleAccess()
+  const [modelId, setModelId] = useState(() => startingModel(settings.modelId, googleAccess))
   const studioModel = getModel(modelId)
   // Edits with this model go through Vertex AI (chosen in the settings
   // panel): the people settings made there apply here as well
-  const viaVertex = goesThroughVertex(modelId, useGoogleAccess())
+  const viaVertex = goesThroughVertex(modelId, googleAccess)
   // How the content filters go out for this model (it follows what the tab
   // remembers of what Google took)
   useFiltersMemory()

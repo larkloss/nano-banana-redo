@@ -1,5 +1,6 @@
 import type { PromptWorkspace, Settings } from '../types'
 import { normalizeSettings } from './storage'
+import { parseFileSubjects, type FileSubjects } from './subjects'
 
 // Storage that outlives the browser: the app reads and writes a real file the
 // user picks (File System Access API, available on file:// in Chrome/Edge).
@@ -12,8 +13,12 @@ import { normalizeSettings } from './storage'
 export interface PromptFilePayload {
   version: 1
   updatedAt: number
+  // (the first subject's modules, and its plain prompt in the settings)
   workspace: PromptWorkspace
   settings: Settings
+  // The subjects, once there is more than the first one under its first
+  // name: the list, and the prompt of each of the others
+  subjects?: FileSubjects
 }
 
 // Minimal shape of the parts of FileSystemFileHandle this app uses, including
@@ -94,6 +99,7 @@ export function parsePayloadText(text: string): PromptFilePayload | null {
     updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
     workspace: parsed.workspace,
     settings: normalizeSettings(parsed.settings),
+    subjects: parseFileSubjects(parsed.subjects),
   }
 }
 

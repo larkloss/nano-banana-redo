@@ -10,6 +10,8 @@ import { MentionContext } from '../common/mentionContext'
 import { danglingMentions } from '../../lib/mentions'
 
 interface Props {
+  // Who the pictures are of (the subject chosen above)
+  subjectName: string
   prompt: string
   onPromptChange: (prompt: string) => void
   workspaceApi: PromptWorkspaceApi
@@ -24,6 +26,7 @@ interface Props {
 }
 
 export function PromptPanel({
+  subjectName,
   prompt,
   onPromptChange,
   workspaceApi,
@@ -80,6 +83,7 @@ export function PromptPanel({
       }}
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
+      data-prompt-panel
       className={`soft-shadow relative rounded-2xl border bg-zinc-900 p-4 transition-colors ${
         dragOver ? 'border-blue-500' : 'border-zinc-800'
       }`}
@@ -138,7 +142,7 @@ export function PromptPanel({
             placeholder={
               singleBox
                 ? 'Describe the shot — subject, camera move, lighting, audio. Negatives go here too ("no dialogue", "single unbroken shot").'
-                : 'Describe the Abigail Chase artwork you want… (your fixed prompt goes here)'
+                : `Describe the ${subjectName} artwork you want… (your fixed prompt goes here)`
             }
             rows={singleBox ? 10 : 8}
             className="w-full resize-y rounded-md bg-transparent text-sm leading-relaxed text-zinc-200 placeholder-zinc-600 outline-none disabled:opacity-60"

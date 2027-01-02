@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { loadStoredReferences, onStoredReferencesChange, saveStoredReferences, type StoredReference } from './refStore'
 import { base64ToBlob } from './imageUtils'
+import { loadSubjects, refSlot } from './subjects'
 
 // ---------------------------------------------------------------------------
 // Cloud sync for the password-protected deployment (worker/index.ts).
@@ -39,8 +40,9 @@ export interface CloudStatus {
   error: string | null
 }
 
-// Reference-photo slots that exist in the apps (IndexedDB keys)
-const REF_SLOTS = ['generator']
+// Reference-photo slots that exist in the apps (IndexedDB keys): one per
+// subject, the first subject's being "generator"
+const refSlots = () => loadSubjects().map((subject) => refSlot(subject.id))
 // Per-device bookkeeping that must not follow the user around
 const DEVICE_ONLY_KEYS = new Set(['nbr.promptSync.updatedAt'])
 // Where unpushed edits are remembered. Deliberately not "nbr." so it never syncs.
@@ -183,7 +185,8 @@ export async function bootCloud(): Promise<void> {
     const name = localStorage.key(i)
     if (name && isSyncedKey(name) && !(name in keys)) dirty.add(name)
   }
-  for (const slot of REF_SLOTS) {
+  // (read after the cloud's values were applied: the list of subjects is one of them)
+  for (const slot of refSlots()) {
     if (!(`refs:${slot}` in keys) && (await loadStoredReferences(slot)).length > 0) dirty.add(`refs:${slot}`)
   }
   saveMeta()

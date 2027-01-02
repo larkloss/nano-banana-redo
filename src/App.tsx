@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSettings } from './hooks/useSettings'
 import { usePromptFileSync } from './hooks/usePromptFileSync'
 import type { PromptFilePayload } from './lib/promptFile'
-import { usePromptWorkspace } from './hooks/usePromptWorkspace'
+import { useSubjects } from './hooks/useSubjects'
 import { useGenerationEngine } from './hooks/useGenerationEngine'
 import { usePersistedReferences } from './hooks/usePersistedReferences'
 import { RunSettingsPanel } from './components/settings/RunSettingsPanel'
 import { PromptPanel } from './components/prompt/PromptPanel'
+import { SubjectTabs } from './components/prompt/SubjectTabs'
 import { RunBar } from './components/run/RunBar'
 import { Gallery } from './components/gallery/Gallery'
 import { EditStudio } from './components/studio/EditStudio'
@@ -27,20 +28,29 @@ const MAX_UPLOADS = 12
 
 function App() {
   const { settings, update, replaceSettings, provider, apiKeys, setApiKey } = useSettings()
-  const workspaceApi = usePromptWorkspace()
-  const { replaceWorkspace } = workspaceApi
+  // Who the pictures are of: the prompt (modules and plain prompt) and the
+  // reference photos are those of the subject chosen at the top
+  const subjects = useSubjects()
+  const { workspaceApi, adopt: adoptSubjects } = subjects
   const adoptFromFile = useCallback(
     (payload: PromptFilePayload) => {
-      replaceWorkspace(payload.workspace)
+      adoptSubjects(payload.workspace, payload.subjects)
       replaceSettings(payload.settings)
     },
     // replaceSettings is stable for the component's lifetime
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [replaceWorkspace],
+    [adoptSubjects],
   )
-  const sync = usePromptFileSync({ workspace: workspaceApi.workspace, settings, onAdopt: adoptFromFile })
+  // (the file holds the first subject's modules where it always held the
+  // modules, and the other subjects beside them)
+  const sync = usePromptFileSync({
+    workspace: subjects.mainWorkspace,
+    settings,
+    subjects: subjects.fileSubjects,
+    onAdopt: adoptFromFile,
+  })
   const { runState, images, start, stop, addImage, clearImages, isRunning } = useGenerationEngine()
-  const [references, setReferences] = usePersistedReferences('generator')
+  const [references, setReferences] = usePersistedReferences(subjects.refSlot)
   const studio = useEditStudio({ settings, references, onResult: addImage })
   // The user's own pictures: into the gallery like any other, and the first
   // one straight into the edit studio
@@ -85,8 +95,12 @@ function App() {
   // Video models are driven by one whole description, so the modular builder
   // is bypassed entirely for them
   const isVideoModel = getModel(settings.modelId).output === 'video'
+  // The plain prompt: the first subject's is the one in the settings (where
+  // it always was), every other subject has its own
+  const plainPrompt = subjects.isMain ? settings.prompt : subjects.prompt
+  const setPlainPrompt = (prompt: string) => (subjects.isMain ? update({ prompt }) : subjects.setPrompt(prompt))
   const effectivePrompt =
-    !isVideoModel && workspaceApi.workspace.mode === 'modular' ? workspaceApi.assembled : settings.prompt
+    !isVideoModel && workspaceApi.workspace.mode === 'modular' ? workspaceApi.assembled : plainPrompt
 
   // With references, Grok goes through the image-edit endpoint instead of
   // text-to-image, which changes what the other controls do
@@ -192,7 +206,7 @@ function App() {
           <div className="min-w-0">
             <h1 className="text-base font-semibold text-zinc-100">Nano Banana Studio</h1>
             <p className="truncate text-xs text-zinc-500">
-              Abigail Chase fan-art · retries refusals for you · now drawing with{' '}
+              {subjects.active.name} fan-art · retries refusals for you · now drawing with{' '}
               <span className="text-zinc-300">{model.label}</span>
             </p>
           </div>
@@ -210,9 +224,21 @@ function App() {
             {theme === 'light' ? '🌙 Dark' : '☀️ Light'}
           </button>
         </header>
+        <SubjectTabs
+          subjects={subjects.subjects}
+          activeId={subjects.active.id}
+          onSelect={subjects.select}
+          onCreate={(name, copy) => subjects.create(name, copy, settings.prompt)}
+          onRename={subjects.rename}
+          onRemove={subjects.remove}
+          disabled={isRunning}
+        />
         <PromptPanel
-          prompt={settings.prompt}
-          onPromptChange={(prompt) => update({ prompt })}
+          // (a subject's boxes are its own: nothing typed for one is shown for another)
+          key={subjects.active.id}
+          subjectName={subjects.active.name}
+          prompt={plainPrompt}
+          onPromptChange={setPlainPrompt}
           workspaceApi={workspaceApi}
           references={references}
           onReferencesChange={setReferences}

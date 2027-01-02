@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { PromptMode, PromptModule, PromptWorkspace } from '../types'
 import { loadPromptWorkspace, savePromptWorkspace, emptyModule } from '../lib/storage'
 import { assembleModules, type SplitResult } from '../lib/promptAssembly'
 
 // Generator and video app each pass their own storageKey/defaultNames so
 // their module libraries live side by side without clobbering each other.
+// (The generator keeps one workspace per subject: see useSubjects.)
 export function usePromptWorkspace(storageKey?: string, defaultNames?: string[]) {
   const [workspace, setWorkspace] = useState<PromptWorkspace>(() =>
     loadPromptWorkspace(storageKey, defaultNames),
@@ -17,6 +18,11 @@ export function usePromptWorkspace(storageKey?: string, defaultNames?: string[])
     return () => clearTimeout(saveTimer.current)
   }, [workspace, storageKey])
 
+  return useWorkspaceApi(workspace, setWorkspace)
+}
+
+// Everything the prompt editor does to a workspace, whoever holds it
+export function useWorkspaceApi(workspace: PromptWorkspace, setWorkspace: Dispatch<SetStateAction<PromptWorkspace>>) {
   const assembled = useMemo(() => assembleModules(workspace.modules), [workspace.modules])
 
   const setMode = (mode: PromptMode) => setWorkspace((prev) => ({ ...prev, mode }))
@@ -129,4 +135,4 @@ export function usePromptWorkspace(storageKey?: string, defaultNames?: string[])
   }
 }
 
-export type PromptWorkspaceApi = ReturnType<typeof usePromptWorkspace>
+export type PromptWorkspaceApi = ReturnType<typeof useWorkspaceApi>
