@@ -47,6 +47,7 @@ function App() {
     workspace: subjects.mainWorkspace,
     settings,
     subjects: subjects.fileSubjects,
+    takenIn: subjects.takenIn,
     onAdopt: adoptFromFile,
   })
   const { runState, images, start, stop, addImage, clearImages, isRunning } = useGenerationEngine()

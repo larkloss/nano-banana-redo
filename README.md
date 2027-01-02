@@ -54,9 +54,12 @@ npm run dev
   — or two tabs — that each make a subject keep both, and a deleted subject leaves a mark
   that carries the deletion to the other devices. Where one device deleted a subject and
   another changed it, the question which version wins is answered for the whole subject
-  (name, prompt and photos together). Subjects follow the cloud sync; the
-  settings file carries their prompts and the deletions (no photos), and does not take
-  away a subject that only the browser has. Which tab a browser is on is its own
+  (name, prompt and photos together); any other question is about the one thing it names
+  (the name, the prompt or the photos), and leaves what the other device did to the rest.
+  Subjects follow the cloud sync; the settings file carries their prompts and the
+  deletions (no photos), and does not take away a subject that only the browser has. With
+  two tabs open on one settings file, the tab an edit is made in writes the file. Which
+  tab a browser is on is its own, and is not synced.
 - **Models**: Nano Banana 3 (`gemini-nano-banana-3`, the default), Nano Banana 2.1
   (`gemini-nano-banana-2.1`), Nano Banana Pro (`gemini-3-pro-image-preview`)
 - **System instructions**: optional AI Studio-style instruction box below the model

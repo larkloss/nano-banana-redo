@@ -311,10 +311,22 @@ export function storedSubjectsForFile(): FileSubjects | undefined {
   return subjectsForFile(list, Object.fromEntries(list.map(({ id }) => [id, loadSubjectData(id)])), removed)
 }
 
+// Is this what a subject's entry holds once the subject was deleted?
+export function isRemovedEntry(value: string | null | undefined): boolean {
+  if (!value) return false
+  try {
+    return Boolean((JSON.parse(value) as { removed?: unknown } | null)?.removed)
+  } catch {
+    return false
+  }
+}
+
 // Every synced value that is one subject's (the first subject's are not a
-// unit: they are where they always were) — or null for any other name. The
-// cloud settles a conflict about a subject for all of them at once, so that
-// a subject is never left alive without its prompt, or the other way round.
+// unit: they are where they always were) — or null for any other name, the
+// subject's entry first and its photo list last. Where one device deleted a
+// subject and another changed it, the cloud settles that for all of them at
+// once, so that a subject is never left alive without its prompt, or the
+// other way round.
 export function subjectValueNames(name: string): string[] | null {
   const id = name.match(ENTRY)?.[1] ?? name.match(/^refs:generator_([a-z0-9]{1,16})$/)?.[1]
   if (!id || id === MAIN_SUBJECT) return null
@@ -340,7 +352,11 @@ export function fileTag(name: string | undefined): string {
     .normalize('NFC')
     .toLowerCase()
     .normalize('NFC')
-    .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
+    // (a mark counts with the letter before it; one after a sign, or at the
+    // start, goes with the signs: the invisible part of "❤️", say — and the
+    // parts that only say how a sign is drawn go in any case)
+    .replace(/[\uFE00-\uFE0F\u20E3]/g, '')
+    .replace(/(?:[^\p{L}\p{N}\p{M}]+\p{M}*)+|^\p{M}+/gu, '-')
     .replace(/^-+|-+$/g, '')
   // (a name of signs only: not to be taken for another subject's)
   return tag || 'subject'

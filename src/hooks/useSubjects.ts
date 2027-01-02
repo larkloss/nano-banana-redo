@@ -185,6 +185,10 @@ export function useSubjects() {
     latest.current = state
   }, [state])
 
+  // How often this tab took in what another tab stored: that is no edit made
+  // here, and the settings file is the other tab's to write
+  const [takenIn, setTakenIn] = useState(0)
+
   // Another tab of this browser made, renamed or deleted a subject, or wrote
   // one's prompt: this one takes the list as it now is, and the prompt of
   // every subject it has no unsaved changes of its own to. (A subject that is
@@ -220,6 +224,7 @@ export function useSubjects() {
         const next = without(prev, gone)
         return { ...next, list, data: { ...next.data, ...fresh }, removed }
       })
+      setTakenIn((n) => n + 1)
     }
     window.addEventListener('storage', onStorage)
     return () => window.removeEventListener('storage', onStorage)
@@ -289,6 +294,7 @@ export function useSubjects() {
     remove,
     mainWorkspace,
     fileSubjects,
+    takenIn,
     adopt,
   }
 }

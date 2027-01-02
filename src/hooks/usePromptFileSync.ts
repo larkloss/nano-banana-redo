@@ -31,13 +31,16 @@ interface Params {
   settings: Settings
   // The other subjects (nothing while there is only the first one)
   subjects?: FileSubjects
+  // Goes up whenever the subjects changed because another tab of this browser
+  // stored something (and not through an edit made in this one)
+  takenIn?: number
   // Applied when the file turns out to be newer than what's in this browser
   onAdopt: (payload: PromptFilePayload) => void
 }
 
 // Mirrors the prompt library and run settings into a user-picked file. The
 // file is the durable copy — localStorage stays as the fast local cache.
-export function usePromptFileSync({ workspace, settings, subjects, onAdopt }: Params) {
+export function usePromptFileSync({ workspace, settings, subjects, takenIn = 0, onAdopt }: Params) {
   const supported = isFileSyncSupported()
   const [status, setStatus] = useState<SyncStatus>(supported ? { kind: 'off' } : { kind: 'unsupported' })
   const handleRef = useRef<SyncFileHandle | null>(null)
@@ -47,6 +50,7 @@ export function usePromptFileSync({ workspace, settings, subjects, onAdopt }: Pa
   const localStampRef = useRef<number>(readLocalStamp())
   // Last content seen by the change watcher, to tell real edits from re-renders
   const baselineRef = useRef<string | null>(null)
+  const takenInRef = useRef(takenIn)
   const writeTimer = useRef<number | undefined>(undefined)
   // Latest values for the debounced writer, which fires long after render
   const liveRef = useRef({ workspace, settings, subjects })
@@ -153,6 +157,14 @@ export function usePromptFileSync({ workspace, settings, subjects, onAdopt }: Pa
       baselineRef.current = body
       return
     }
+    if (takenIn !== takenInRef.current) {
+      // What another tab stored is not an edit made here: that tab writes the
+      // file. This one's copy of the rest (the first subject's modules, the
+      // settings) may be older than what that tab has written
+      takenInRef.current = takenIn
+      baselineRef.current = body
+      return
+    }
     const connected = syncedRef.current !== null && handleRef.current !== null
     if (body === baselineRef.current) {
       // Nothing changed here — but a file that was just taken in may hold
@@ -170,7 +182,7 @@ export function usePromptFileSync({ workspace, settings, subjects, onAdopt }: Pa
     }
     clearTimeout(writeTimer.current)
     writeTimer.current = window.setTimeout(() => void push('auto'), WRITE_DEBOUNCE_MS)
-  }, [workspace, settings, subjects, push, status.kind])
+  }, [workspace, settings, subjects, takenIn, push, status.kind])
   useEffect(() => () => clearTimeout(writeTimer.current), [])
 
   // A picker that refuses to open must say why — silently doing nothing looks

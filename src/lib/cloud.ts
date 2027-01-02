@@ -7,7 +7,7 @@ import {
   type StoredReference,
 } from './refStore'
 import { base64ToBlob } from './imageUtils'
-import { loadSubjects, refSlot, subjectValueNames } from './subjects'
+import { isRemovedEntry, loadSubjects, refSlot, subjectValueNames } from './subjects'
 
 // ---------------------------------------------------------------------------
 // Cloud sync for the password-protected deployment (worker/index.ts).
@@ -60,15 +60,22 @@ const MAX_PUSH_CHANGES = 80
 // keeps its original); keeps every upload far from the server's limits
 const SYNC_PHOTO_MAX_BYTES = 8 * 1024 * 1024
 
-// The names with, for each that is one of a subject's values, that subject's
-// other values: a subject is settled as a whole (its name, its prompt, its
-// photos), so that it is never left alive without its prompt and photos, or
-// deleted with them still there
-function withWholeSubjects(names: Iterable<string>): string[] {
+// The names with, for each that is a value of a subject which one side
+// deleted and the other still has, that subject's other values: such a
+// subject is settled as a whole (its name, its prompt, its photos), so that
+// it is never left alive without its prompt and photos, or deleted with them
+// still there. Any other conflict is about the named values alone: what the
+// other device did to the rest of the subject stays.
+function withDeletedSubjectsWhole(names: Iterable<string>, cloud: Record<string, StoredValue>): string[] {
   const all = new Set<string>()
   for (const name of names) {
     all.add(name)
-    for (const other of subjectValueNames(name) ?? []) all.add(other)
+    const whole = subjectValueNames(name)
+    if (!whole) continue
+    const entry = whole[0]
+    if (isRemovedEntry(localStorage.getItem(entry)) !== isRemovedEntry(cloud[entry]?.value)) {
+      whole.forEach((other) => all.add(other))
+    }
   }
   return [...all]
 }
@@ -119,6 +126,10 @@ const syncedValues = new Map<string, string | null>()
 const dirty = new Set<string>()
 // Keys the user chose to overwrite the cloud with ("keep this one", import)
 const forceKeys = new Set<string>()
+// Photo lists of subjects deleted here, until the deletion is in the cloud:
+// such a list goes up with it even when it was empty already, so that a
+// photo another device adds meanwhile is asked about and not dropped
+const deletedHere = new Set<string>()
 const pendingRefs = new Map<string, StoredReference[]>()
 // Photos the cloud lists that couldn't be downloaded right now. They stay in
 // every list this device pushes, so a network blip never deletes them.
@@ -175,14 +186,14 @@ export async function bootCloud(): Promise<void> {
   const unpushed = new Set(meta.dirty)
   const conflicts: string[] = []
 
-  // A subject with an unpushed edit that the cloud has moved on from (renamed
-  // here, deleted there, say) is asked about as a whole: none of its values is
+  // A subject deleted on one side and changed on the other (renamed here,
+  // deleted there, say) is asked about as a whole: none of its values is
   // taken from the cloud before the answer
   const asked = new Set<string>()
   for (const name of unpushed) {
     const stored = keys[name]
     if (!stored || !subjectValueNames(name) || stored.version === (meta.base[name] ?? 0)) continue
-    if ((await localValue(name)) !== stored.value) withWholeSubjects([name]).forEach((n) => asked.add(n))
+    if ((await localValue(name)) !== stored.value) withDeletedSubjectsWhole([name], keys).forEach((n) => asked.add(n))
   }
 
   for (const [name, stored] of Object.entries(keys)) {
@@ -193,6 +204,12 @@ export async function bootCloud(): Promise<void> {
       const local = await localValue(name)
       if (local === stored.value) {
         baseVersions.set(name, stored.version)
+        // (the list of a subject deleted here that did not go up yet)
+        const whole = subjectValueNames(name)
+        if (unpushed.has(name) && whole?.[3] === name && isRemovedEntry(localStorage.getItem(whole[0]))) {
+          deletedHere.add(name)
+          dirty.add(name)
+        }
       } else {
         const seen = meta.base[name] ?? 0
         baseVersions.set(name, seen)
@@ -315,7 +332,19 @@ function installHooks(): void {
 }
 
 function noteChange(name: string): void {
-  if (currentValue(name) === syncedValues.get(name) && baseVersions.has(name) && !forceKeys.has(name)) {
+  const whole = subjectValueNames(name)
+  if (whole?.[0] === name) {
+    // A subject deleted here: its photo list goes up too, changed or not
+    const list = whole[3]
+    if (!isRemovedEntry(localStorage.getItem(name))) {
+      deletedHere.delete(list)
+    } else if (!isRemovedEntry(syncedValues.get(name))) {
+      deletedHere.add(list)
+      dirty.add(list)
+    }
+  }
+  const unchanged = currentValue(name) === syncedValues.get(name) && baseVersions.has(name)
+  if (unchanged && !forceKeys.has(name) && !deletedHere.has(name)) {
     dirty.delete(name)
   } else {
     dirty.add(name)
@@ -423,6 +452,7 @@ async function pushNow({ keepalive = false } = {}): Promise<boolean> {
       baseVersions.set(name, versions[name])
       syncedValues.set(name, change.value)
       forceKeys.delete(name)
+      deletedHere.delete(name)
       // Edited again while the push was in flight? Then it stays dirty.
       if (currentValue(name) === change.value) dirty.delete(name)
     }
@@ -519,13 +549,14 @@ export async function loadCloudVersion(): Promise<void> {
   if (!res.ok) throw new Error(`Could not load from the cloud (${res.status})`)
   const { keys } = (await res.json()) as { keys: Record<string, StoredValue> }
   clearTimeout(pushTimer)
-  const names = status.conflictKeys.length > 0 ? withWholeSubjects(status.conflictKeys) : Object.keys(keys)
+  const names = status.conflictKeys.length > 0 ? withDeletedSubjectsWhole(status.conflictKeys, keys) : Object.keys(keys)
   for (const name of names) {
     const stored = keys[name] ?? { value: null, version: 0 }
     if (name.startsWith('refs:')) pendingRefs.delete(name.slice(5))
     await applyValue(name, stored)
     dirty.delete(name)
     forceKeys.delete(name)
+    deletedHere.delete(name)
   }
   saveMeta()
   location.reload()
@@ -534,7 +565,19 @@ export async function loadCloudVersion(): Promise<void> {
 // Resolve a conflict in this device's favour: overwrite only the values the
 // banner listed; other edits still go through the normal version check
 export async function keepThisVersion(): Promise<void> {
-  withWholeSubjects(status.conflictKeys).forEach((name) => {
+  // (whether the other device deleted a subject is not in what the push was
+  // refused with: the cloud is asked)
+  let keys: Record<string, StoredValue>
+  try {
+    const res = await fetch('/api/snapshot', { cache: 'no-store' })
+    if (res.status === 401) return goToLogin()
+    // (the question stays, to be answered once the cloud can be reached)
+    if (!res.ok) return
+    keys = ((await res.json()) as { keys: Record<string, StoredValue> }).keys
+  } catch {
+    return
+  }
+  withDeletedSubjectsWhole(status.conflictKeys, keys).forEach((name) => {
     forceKeys.add(name)
     dirty.add(name)
   })

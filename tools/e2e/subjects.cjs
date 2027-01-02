@@ -652,6 +652,124 @@ const left = Object.keys(s).filter((k) => k.includes(annabethId))
     await context.close()
   }
 
+  // 5d. What a third review found
+  {
+    // Two devices change the same subject and nobody deletes it: an answer is about what was asked, and the rest of the other device's work stays
+    const shared = makeCloud()
+    const first = await device(browser, shared, answer, { seed: OLD })
+    await newSubject(first.p, 'Gwen')
+    await first.p.locator('[data-prompt-panel] textarea').nth(1).fill('GWEN-CORE')
+    await addPhoto(first.p, 'gwen.png', buf(gwenPng))
+    await waitPhotos(first.p, ['gwen.png'])
+    await sleep(3500)
+    const second = await device(browser, shared, answer)
+    await tab(second.p, 'Gwen').click()
+    await waitPhotos(second.p, ['gwen.png'])
+    const gwen = (await tabs(second.p)).find((x) => x.name === 'Gwen').id
+    const inCloud = () => ({ meta: shared.keys[`nbr.subject.${gwen}.meta.v1`]?.value || '', modules: shared.keys[`nbr.subject.${gwen}.promptModules.v1`]?.value || '', refs: JSON.parse(shared.keys[`refs:generator_${gwen}`]?.value || '[]').map((r) => r.name) })
+    await first.p.locator('[data-prompt-panel] textarea').nth(2).fill('A-NEW-WORK')
+    await addPhoto(first.p, 'gwen2.png', buf(gwen2Png))
+    await waitPhotos(first.p, ['gwen.png', 'gwen2.png'])
+    await sleep(3500)
+    const before = shared.pushes.length
+    await second.p.locator('[data-prompt-panel] textarea').nth(1).fill('B-CORE')
+    await second.p.locator('button', { hasText: /^Keep this one$/ }).click({ timeout: 15000 })
+    await sleep(4000)
+    const forced = shared.pushes.slice(before).flatMap((body) => Object.entries(JSON.parse(body).changes).filter(([, change]) => change.force).map(([name]) => name))
+    let c = inCloud()
+    check('both changed a subject’s prompt, “Keep this one”: only the prompt is put over the cloud’s — the photo the other device added stays', forced.join(',') === `nbr.subject.${gwen}.promptModules.v1` && c.modules.includes('B-CORE') && c.refs.join(',') === 'gwen.png,gwen2.png' && Object.keys(shared.blobs).length === 2, `forced ${forced.join(',')} / photos ${c.refs}`)
+    await first.p.reload(); await first.p.waitForSelector('[data-subjects]')
+    await waitPhotos(first.p, ['gwen.png', 'gwen2.png']).catch(() => undefined)
+    check('… and is still there on the device that added it', (await photos(first.p)).join(',') === 'gwen.png,gwen2.png' && (await slot(first.p, `generator_${gwen}`)).length === 2, `${await photos(first.p)}`)
+    // Renamed on both, and this one also wrote more of the prompt: taking the cloud's name keeps that
+    await second.p.reload(); await second.p.waitForSelector('[data-subjects]')
+    await waitPhotos(second.p, ['gwen.png', 'gwen2.png']).catch(() => undefined)
+    await barButton(first.p, 'Rename').click()
+    await first.p.locator('[data-subject-form=rename] input').fill('Gwen A')
+    await first.p.locator('[data-subject-form=rename] button[type=submit]').click()
+    await sleep(3500)
+    await second.p.locator('[data-prompt-panel] textarea').nth(2).fill('B-LATER-WORK')
+    await barButton(second.p, 'Rename').click()
+    await second.p.locator('[data-subject-form=rename] input').fill('Gwen B')
+    await second.p.locator('[data-subject-form=rename] button[type=submit]').click()
+    await second.p.locator('button', { hasText: /^Use the cloud version$/ }).click({ timeout: 15000 })
+    await second.p.waitForFunction(() => [...document.querySelectorAll('[data-subjects] [role=tab]')].some((t) => t.textContent.trim() === 'Gwen A'), null, { timeout: 15000 }).catch(() => undefined)
+    await sleep(4000)
+    c = inCloud()
+    check('renamed on both, “Use the cloud version”: the name is the cloud’s, and what this device wrote in the prompt is kept and goes up', (await activeName(second.p)) === 'Gwen A' && (await moduleTexts(second.p)).includes('B-LATER-WORK') && c.modules.includes('B-LATER-WORK') && /Gwen A/.test(c.meta) && c.refs.length === 2, `${await activeName(second.p)} / ${(await moduleTexts(second.p)).filter(Boolean)} / cloud ${/B-LATER-WORK/.test(c.modules)}`)
+    // The other device then writes on without being asked anything
+    await first.p.reload(); await first.p.waitForSelector('[data-subjects]')
+    await first.p.locator('[data-prompt-panel] textarea').nth(3).fill('A-LATER-WORK')
+    await sleep(3500)
+    c = inCloud()
+    check('… and the other device’s next change is taken without a question', (await first.p.locator('button', { hasText: /^Keep this one$/ }).count()) === 0 && c.modules.includes('A-LATER-WORK') && c.modules.includes('B-LATER-WORK'), `banner ${await first.p.locator('button', { hasText: /^Keep this one$/ }).count()}`)
+
+    // Deleted there while its photo list was empty, and a photo added here: that is asked about, not dropped
+    await newSubject(first.p, 'Mary')
+    await first.p.locator('[data-prompt-panel] textarea').nth(1).fill('MARY-CORE')
+    await addPhoto(first.p, 'mary.png', buf(abigailPng))
+    await waitPhotos(first.p, ['mary.png'])
+    await sleep(3500)
+    // (the button shows when the photo is pointed at)
+    await first.p.locator('[data-prompt-panel] button[title="Remove reference"]').first().evaluate((b) => b.click())
+    await sleep(3500)
+    const mary = (await tabs(first.p)).find((x) => x.name === 'Mary').id
+    await second.p.reload(); await second.p.waitForSelector('[data-subjects]')
+    await tab(second.p, 'Mary').click()
+    const emptyList = shared.keys[`refs:generator_${mary}`]?.value
+    await barButton(first.p, 'Delete').click()
+    await first.p.locator('[role=alertdialog] button', { hasText: /^Delete Mary$/ }).click()
+    await sleep(3500)
+    await addPhoto(second.p, 'mary2.png', buf(gwen2Png))
+    const asked = await second.p.locator('button', { hasText: /^Keep this one$/ }).click({ timeout: 15000 }).then(() => true, () => false)
+    await sleep(4000)
+    const m = { meta: shared.keys[`nbr.subject.${mary}.meta.v1`]?.value || '', modules: shared.keys[`nbr.subject.${mary}.promptModules.v1`]?.value || '', refs: JSON.parse(shared.keys[`refs:generator_${mary}`]?.value || '[]').map((r) => r.name) }
+    check('deleted there with an empty photo list, a photo added here: it is asked about, and “Keep this one” keeps the subject whole', emptyList === '[]' && asked && /Mary/.test(m.meta) && m.modules.includes('MARY-CORE') && m.refs.join(',') === 'mary2.png', `list before ${emptyList} / asked ${asked} / ${m.meta} / ${m.refs}`)
+    check('no errors, and no name the deployment would refuse', first.errors.length + second.errors.length === 0 && shared.badNames.length === 0, [...first.errors, ...second.errors, ...shared.badNames].join(' | '))
+    await first.context.close(); await second.context.close()
+  }
+  {
+    // Two tabs on one settings file: the tab that only takes in what the other stored does not write the file
+    const init = () => {
+      const handle = {
+        name: 'prompts.json',
+        getFile: async () => new File([localStorage.getItem('testfile') || ''], 'prompts.json'),
+        createWritable: async () => ({ write: async (text) => { localStorage.setItem('testfile', text); sessionStorage.setItem('writes', String(Number(sessionStorage.getItem('writes') || 0) + 1)) }, close: async () => undefined }),
+        queryPermission: async () => 'granted',
+      }
+      window.showSaveFilePicker = async () => handle
+      window.showOpenFilePicker = async () => [handle]
+    }
+    const one = await device(browser, null, answer, { seed: OLD, init })
+    const { p } = one
+    const file = () => p.evaluate(() => JSON.parse(localStorage.getItem('testfile') || 'null'))
+    const panelButton = (page, label) => page.locator('aside button, button', { hasText: new RegExp(`^${label}$`) }).first()
+    await newSubject(p, 'Gwen')
+    await p.locator('[data-prompt-panel] textarea').nth(1).fill('GWEN-CORE')
+    await panelButton(p, 'Save as…').click()
+    await p.waitForFunction(() => (localStorage.getItem('testfile') || '').includes('GWEN-CORE'), null, { timeout: 15000 })
+    const q = await one.secondTab()
+    await panelButton(q, 'Open…').click()
+    await q.waitForFunction(() => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Reload from file'), null, { timeout: 15000 })
+    await sleep(1500)
+    await q.evaluate(() => sessionStorage.setItem('writes', '0'))
+    await tab(p, 'Abigail').click()
+    const core = (await moduleTexts(p)).indexOf('ABIGAIL-CORE')
+    await p.locator('[data-prompt-panel] textarea').nth(core).fill('ABIGAIL-EDITED-IN-TAB-1')
+    await p.waitForFunction(() => (localStorage.getItem('testfile') || '').includes('ABIGAIL-EDITED-IN-TAB-1'), null, { timeout: 15000 })
+    await tab(p, 'Gwen').click()
+    await p.locator('[data-prompt-panel] textarea').nth(2).fill('GWEN-MORE')
+    await p.waitForFunction(() => (localStorage.getItem('testfile') || '').includes('GWEN-MORE'), null, { timeout: 15000 })
+    await sleep(3000)
+    const f = await file()
+    const writes = await q.evaluate(() => Number(sessionStorage.getItem('writes') || 0))
+    check('a tab that only takes in what another tab wrote for a subject does not write the settings file (the first subject’s newer modules stay in it)', writes === 0 && JSON.stringify(f.workspace).includes('ABIGAIL-EDITED-IN-TAB-1') && JSON.stringify(f.subjects).includes('GWEN-MORE'), `${writes} writes by the other tab / ${f.workspace.modules.map((x) => x.text).join('|')}`)
+    await tab(q, 'Gwen').click()
+    check('… and shows what the other tab wrote', (await moduleTexts(q)).includes('GWEN-MORE'), (await moduleTexts(q)).filter(Boolean).join('|'))
+    check('no errors in the two tabs with a file', one.errors.length === 0, one.errors.join(' | '))
+    await one.context.close()
+  }
+
   // =========================================================================
   // 6. The settings file (where the page is not the deployment)
   // =========================================================================
